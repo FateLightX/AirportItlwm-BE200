@@ -1,0 +1,5447 @@
+//
+//  AirportItlwmAWDLInterface.cpp
+//  AirportItlwm
+//
+//  awdl0 for macOS 14-27: the AWDL control plane and its data path.
+//
+
+#include "AirportItlwmV2.hpp"
+#include "AirportItlwmAWDLInterface.hpp"
+#include "AirportItlwmAWDLPlane.hpp"
+#include "AirportItlwmAWDLTimeline.hpp"
+#include "AirportItlwmSkywalkInterface.hpp"
+#include <HAL/ItlAWDLBootArg.hpp>
+#include <HAL/ItlAWDLWindow.hpp>
+#include <HAL/ItlAWDLPeerCounts.hpp>
+#include <netinet/in.h>
+
+#ifdef ITL_AWDL_TARGET
+
+// Match the native-cache activity interval used by ForbiddenItlwm.
+static constexpr uint64_t kPeerCacheActiveUs = 2000000;
+// Without a frame from the peer for this long, go back to listening blindly.
+static constexpr uint64_t kPeerStaleUs = 6000000;
+
+// The protocol object is smaller than a proxy interface has any reason to be;
+// the 88304-byte object of 518e5b96 could not boot. Data lives behind pointers.
+static_assert(sizeof(AirportItlwmAWDLInterface) <= 32768, "AWDL protocol object stays small");
+
+extern IOCommandGate *_fCommandGate;
+
+OSDefineMetaClassAndStructors(AirportItlwmAWDLInterface, IO80211AWDLProtocol);
+#ifdef AIRPORT_WCL
+OSDefineMetaClassAndStructors(AirportItlwmLowLatencyEthernetInterface, AirportItlwmEthernetInterface);
+#endif
+
+extern "C" {
+unsigned int awdlGetInterfaceId(IO80211SkywalkInterface *)
+    __asm__("__ZN23IO80211SkywalkInterface14getInterfaceIdEv");
+void awdlSetLowLatencyEnabled(IO80211SkywalkInterface *, bool)
+    __asm__("__ZN23IO80211SkywalkInterface20setLowLatencyEnabledEb");
+void awdlSetCompanionInterfaceId(IO80211SkywalkInterface *, unsigned int)
+    __asm__("__ZN23IO80211SkywalkInterface23setCompanionInterfaceIdEj");
+void awdlSetParentInterface(IO80211SkywalkInterface *, IO80211VirtualInterface *)
+    __asm__("__ZN23IO80211SkywalkInterface18setParentInterfaceEP23IO80211VirtualInterface");
+void awdlSetCompanionLowLatencySkywalkInterface(IO80211VirtualInterface *, IO80211SkywalkInterface *)
+    __asm__("__ZN23IO80211VirtualInterface38setCompanionLowLatencySkywalkInterfaceEP23IO80211SkywalkInterface");
+}
+
+// The internal channel index keeps 5 GHz channel numbers distinct from 6 GHz.
+static uint8_t awdlChannelIndex(ieee80211com *ic, unsigned number, unsigned band)
+{
+    if (band != IEEE80211_CHAN_6GHZ) {
+        if (!number || number >= IEEE80211_CHAN_MAX ||
+            (ic && IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[number])))
+            return 0;
+        return (uint8_t)number;
+    }
+    if (!ic || !ic->ic_awdl_listen_home)
+        return 0;
+    const unsigned index = ieee80211_ieee2chanidx(ic, number, band);
+    if (!index || !isset(ic->ic_chan_active, index))
+        return 0;
+    const auto &channel = ic->ic_channels[index];
+    if ((channel.ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_NOADHOC)) ||
+        (channel.ic_reg_flags & IEEE80211_CHAN_NO_HE))
+        return 0;
+    return (uint8_t)index;
+}
+
+#pragma mark - native table check
+
+/*
+ * This class overrides Apple's IO80211AWDLProtocol slot for slot. On a macOS build whose table moved,
+ * IO80211 would call the wrong function in this object and panic, so awdl0 is only created when the
+ * running table still has known functions at anchor slots spread over its whole length, its own pure
+ * methods where expected, and ends where expected. Anchors as in ForbiddenItlwm's AWDLBuildGuard
+ * (retropineaple/ForbiddenItlwm, GPL-2.0), checked against the AWDL-ABI reports of 25G229, 25G332 and
+ * 25G342 (identical 568-slot tables) and of 24H232 (563 slots). Slots count from the address point.
+ */
+extern "C" {
+extern const uintptr_t awdlNativeProtocolVtable[] __asm__("__ZTV19IO80211AWDLProtocol");
+void awdlAnchorProtocolD1() __asm__("__ZN19IO80211AWDLProtocolD1Ev");
+void awdlAnchorWakeFlags() __asm__("__ZN25IOSkywalkNetworkInterface21getSupportedWakeFlagsEPj");
+void awdlAnchorInterfaceCCA() __asm__("__ZN23IO80211SkywalkInterface15setInterfaceCCAE18apple80211_channeli");
+void awdlAnchorStatsDump() __asm__("__ZN23IO80211SkywalkInterface9statsDumpEv");
+void awdlAnchorMIBdot11() __asm__("__ZN23IO80211SkywalkInterface20setInterfaceMIBdot11EP22apple80211_stat_reportP50apple80211_ManagementInformationBasedot11_counters");
+void awdlAnchorVirtualInit() __asm__("__ZN23IO80211VirtualInterface4initEP17IO80211ControllerP10ether_addrjPKc");
+#if !(__IO80211_TARGET == __MAC_14_4 || __IO80211_TARGET == __MAC_14_0)
+void awdlAnchorSyncDPSStats() __asm__("__ZN23IO80211SkywalkInterface12syncDPSStatsEP26apple82011_postMessage_dps");
+#endif
+void awdlAnchorReserved15() __asm__("__ZN23IO80211VirtualInterface34_RESERVEDIO80211VirtualInterface15Ev");
+void awdlAnchorPureVirtual() __asm__("___cxa_pure_virtual");
+}
+
+const char *AirportItlwmAWDLInterface::
+nativeTableMismatch()
+{
+    struct Anchor { unsigned slot; uintptr_t expected; };
+    const uintptr_t pure = reinterpret_cast<uintptr_t>(&awdlAnchorPureVirtual);
+    const Anchor anchors[] = {
+        {0, reinterpret_cast<uintptr_t>(&awdlAnchorProtocolD1)},
+#if defined(ITL_SEQUOIA_24D_ABI)
+        {297, reinterpret_cast<uintptr_t>(&awdlAnchorWakeFlags)},
+        {379, reinterpret_cast<uintptr_t>(&awdlAnchorInterfaceCCA)},
+        {414, pure},
+        {419, reinterpret_cast<uintptr_t>(&awdlAnchorStatsDump)},
+        {453, reinterpret_cast<uintptr_t>(&awdlAnchorVirtualInit)},
+        {492, reinterpret_cast<uintptr_t>(&awdlAnchorReserved15)},
+        {493, pure},
+        {556, pure},
+        {557, 0},
+#elif __IO80211_TARGET == __MAC_15_2
+        {299, reinterpret_cast<uintptr_t>(&awdlAnchorWakeFlags)},
+        {380, reinterpret_cast<uintptr_t>(&awdlAnchorInterfaceCCA)},
+        {415, pure},        // setMacAddress, pure in IO80211SkywalkInterface on macOS 15
+        {420, reinterpret_cast<uintptr_t>(&awdlAnchorStatsDump)},
+        {460, reinterpret_cast<uintptr_t>(&awdlAnchorVirtualInit)},
+        {499, reinterpret_cast<uintptr_t>(&awdlAnchorReserved15)},
+        {500, pure},        // first IO80211AWDLProtocol method
+        {562, pure},        // last one
+        {563, 0},
+#elif __IO80211_TARGET == __MAC_14_4
+        // 14.8.9 (23J631), 549 slots: 62 AWDL methods on top of a 487-slot
+        // VirtualInterface. No syncDPSStats on this build.
+        {297, reinterpret_cast<uintptr_t>(&awdlAnchorWakeFlags)},
+        {379, reinterpret_cast<uintptr_t>(&awdlAnchorInterfaceCCA)},
+        {386, reinterpret_cast<uintptr_t>(&awdlAnchorMIBdot11)},
+        {420, reinterpret_cast<uintptr_t>(&awdlAnchorStatsDump)},
+        {446, reinterpret_cast<uintptr_t>(&awdlAnchorVirtualInit)},
+        {484, reinterpret_cast<uintptr_t>(&awdlAnchorReserved15)},
+        {485, pure},        // first IO80211AWDLProtocol method
+        {546, pure},        // last one
+        {547, 0},
+#elif __IO80211_TARGET == __MAC_14_0
+        // 14.0-14.3 has no setInfraSpecificFrameStats declaration, so this
+        // build's table is one slot shorter from that method on. No local KDK
+        // for the range: these anchors only confirm the expected 14.0 shape, and
+        // a different table keeps AWDL off.
+        {297, reinterpret_cast<uintptr_t>(&awdlAnchorWakeFlags)},
+        {379, reinterpret_cast<uintptr_t>(&awdlAnchorInterfaceCCA)},
+        {386, reinterpret_cast<uintptr_t>(&awdlAnchorMIBdot11)},
+        {419, reinterpret_cast<uintptr_t>(&awdlAnchorStatsDump)},
+        {445, reinterpret_cast<uintptr_t>(&awdlAnchorVirtualInit)},
+        {483, reinterpret_cast<uintptr_t>(&awdlAnchorReserved15)},
+        {484, pure},        // first IO80211AWDLProtocol method
+        {545, pure},        // last one
+        {546, 0},
+#elif defined(ITL_MACOS27)
+        // 27.2.1 (26B131), 579 slots: IOSkywalkNetworkInterface gained five IPsec virtuals at slot 323 and
+        // IO80211SkywalkInterface / IO80211VirtualInterface three and two more of their own.
+        {300, reinterpret_cast<uintptr_t>(&awdlAnchorWakeFlags)},
+        {386, reinterpret_cast<uintptr_t>(&awdlAnchorInterfaceCCA)},
+        {426, reinterpret_cast<uintptr_t>(&awdlAnchorStatsDump)},
+        {468, reinterpret_cast<uintptr_t>(&awdlAnchorSyncDPSStats)},
+        {514, reinterpret_cast<uintptr_t>(&awdlAnchorReserved15)},
+        {515, pure},        // first IO80211AWDLProtocol method
+        {578, pure},        // last one
+        {579, 0},
+#else
+        {300, reinterpret_cast<uintptr_t>(&awdlAnchorWakeFlags)},
+        {380, reinterpret_cast<uintptr_t>(&awdlAnchorInterfaceCCA)},
+        {420, reinterpret_cast<uintptr_t>(&awdlAnchorStatsDump)},
+        {460, reinterpret_cast<uintptr_t>(&awdlAnchorSyncDPSStats)},
+        {504, reinterpret_cast<uintptr_t>(&awdlAnchorReserved15)},
+        {505, pure},        // first IO80211AWDLProtocol method
+        {567, pure},        // last one
+        {568, 0},
+#endif
+    };
+    const uintptr_t *slots = awdlNativeProtocolVtable + 2;
+    for (const Anchor &a : anchors)
+        if (slots[a.slot] != a.expected)
+            return a.expected ? "blocked: IO80211AWDLProtocol table differs" :
+                "blocked: IO80211AWDLProtocol table is longer than expected";
+    return nullptr;
+}
+
+// The framework frees mExpansionData[2]->fRegistrationInfo with kfree_type when an interface is stopped (Tahoe
+// IOSkywalkFamily: deregisterNetworkInterface and deregisterEthernetInterface null-check the pointer, then free it as a typed
+// 288-byte / Ethernet object). Our own IOMalloc'd records are in other zones. In a normal run registerEthernetInterface
+// replaces them with typed copies; when it was never reached, stop() would free ours. So: if the pointer is still ours, take
+// it out before stop(), and release our buffers ourselves afterwards.
+static void takeOutOwnRegistrationInfo(IOSkywalkNetworkInterface *netIf, IOSkywalkEthernetInterface *ethIf, void *ownNet, void *ownEth)
+{
+    if (netIf && netIf->mExpansionData && ownNet && netIf->mExpansionData->fRegistrationInfo == ownNet)
+        netIf->mExpansionData->fRegistrationInfo = nullptr;
+    if (ethIf && ethIf->mExpansionData2 && ownEth && ethIf->mExpansionData2->fRegistrationInfo == ownEth)
+        ethIf->mExpansionData2->fRegistrationInfo = nullptr;
+}
+
+static void freeOwnRegistrationInfo(void *&ownNet, void *&ownEth)
+{
+    if (ownNet) IOFree(ownNet, sizeof(IOSkywalkNetworkInterface::RegistrationInfo));
+    if (ownEth) IOFree(ownEth, sizeof(IOSkywalkEthernetInterface::RegistrationInfo));
+    ownNet = ownEth = nullptr;
+}
+
+#define AWDL_LOG(fmt, ...) XYLogE("AWDL %s: " fmt "\n", __FUNCTION__, ##__VA_ARGS__)
+
+static bool awDataAllowed();
+static uint64_t hostUs();
+static const uint64_t kNdSeedIntervalUs = 30 * 1000000ULL;
+
+#pragma mark - llw0 BSD interface
+
+#ifdef AIRPORT_WCL
+void AirportItlwmLowLatencyEthernetInterface::
+setLowLatencyAddress(const ether_addr &mac)
+{
+    memcpy(&fMac, &mac, sizeof(fMac));
+    memcpy(fUniqueId, mac.octet, sizeof(mac.octet));
+    fUniqueId[6] = kAirportItlwmLowLatencyInterfaceId;
+}
+
+bool AirportItlwmLowLatencyEthernetInterface::
+initIfnetParams(struct ifnet_init_params *params)
+{
+    setProperty(kIOMACAddress, (void *)&fMac, kIOEthernetAddressSize);
+    setProperty("HiddenInterface", kOSBooleanTrue);
+    if (!AirportItlwmEthernetInterface::initIfnetParams(params))
+        return false;
+    params->uniqueid = fUniqueId;
+    params->uniqueid_len = sizeof(fUniqueId);
+    return true;
+}
+
+IOReturn AirportItlwmLowLatencyEthernetInterface::
+attachToDataLinkLayer(IOOptionBits options, void *parameter)
+{
+    IOReturn ret = AirportItlwmEthernetInterface::attachToDataLinkLayer(options, parameter);
+    if (ret == kIOReturnSuccess && getIfnet())
+        ifnet_set_lladdr(getIfnet(), &fMac, sizeof(fMac));
+    fBSDRegistrationResult = ret;
+    __atomic_store_n(&fBSDRegistrationComplete, true, __ATOMIC_RELEASE);
+    if (_fCommandGate)
+        _fCommandGate->commandWakeup(this);
+    return ret;
+}
+
+IOReturn AirportItlwmLowLatencyEthernetInterface::
+getInterfaceAddress(IOEthernetAddress *addr)
+{
+    memcpy(addr, &fMac, sizeof(fMac));
+    return kIOReturnSuccess;
+}
+
+bool AirportItlwmLowLatencyEthernetInterface::
+setLinkState(IO80211LinkState state)
+{
+    if (!getIfnet())
+        return false;
+    return ifnet_set_flags(getIfnet(),
+        state == kIO80211NetworkLinkUp ? IFF_RUNNING : 0, IFF_RUNNING) == 0;
+}
+
+SInt32 AirportItlwmLowLatencyEthernetInterface::
+performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1)
+{
+    if (cmd == SIOCSIFFLAGS) {
+        auto *driver = OSDynamicCast(AirportItlwm, getController());
+        auto *llw = OSDynamicCast(AirportItlwmLowLatencyInterface, getProvider());
+        if (driver && driver->fHalService && llw) {
+            ifnet_t ifp = getIfnet();
+            bool up = ifp && (ifnet_flags(ifp) & IFF_UP) &&
+                driver->fHalService->get80211Controller()->ic_state == IEEE80211_S_RUN;
+            if (!setLinkState(up ? kIO80211NetworkLinkUp : kIO80211NetworkLinkDown))
+                return EIO;
+            llw->setRunningState(up);
+            llw->reportLinkStatus(up ? 3 : 1, up ? 0x80 : 0);
+        }
+        return 0;
+    }
+    return AirportItlwmEthernetInterface::performCommand(controller, cmd, arg0, arg1);
+}
+
+UInt32 AirportItlwmLowLatencyEthernetInterface::
+outputLowLatency(mbuf_t packet, void *)
+{
+    AirportItlwm *controller = OSDynamicCast(AirportItlwm, getController());
+    if (!controller) {
+        if (packet)
+            mbuf_freem(packet);
+        return kIOReturnOutputDropped;
+    }
+    auto *ic = controller->fHalService->get80211Controller();
+    if (!ic || !ic->ic_awdl_llw_tx || !controller->fAWDLIf || !_fCommandGate) {
+        if (packet)
+            mbuf_freem(packet);
+        return kIOReturnOutputDropped;
+    }
+    IOReturn result = _fCommandGate->runAction(
+        [](OSObject *target, void *pkt, void *sender, void *, void *) -> IOReturn {
+            auto *driver = static_cast<AirportItlwm *>(target);
+            auto *llw = driver->fLLWBsdIf;
+            if (!driver->fAWDLIf || !llw || llw != sender ||
+                !llw->bsdRegistrationComplete() ||
+                llw->bsdRegistrationResult() != kIOReturnSuccess)
+                return kIOReturnNotReady;
+            driver->fAWDLIf->enqueueLowLatencyData((mbuf_t)pkt);
+            return kIOReturnSuccess;
+        }, packet, this);
+    if (result != kIOReturnSuccess)
+        mbuf_freem(packet);
+    return result == kIOReturnSuccess ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
+}
+
+#endif
+
+void AirportItlwmAWDLInterface::
+clearNeighborSeeds()
+{
+    memset(fNdPeers, 0, sizeof(fNdPeers));
+}
+
+/*
+ * XNU's IFEF_AWDL forces IFEF_IPV6_ND6ALT, and ifnet_set_eflags refuses to clear it. awdl0 therefore has no
+ * fe80::/64 route and does no neighbour discovery of its own: its entries are meant to come from wifip2pd. On this
+ * driver none was ever installed, so an iPhone's SYN to port 8770 arrived and the SYN-ACK died in ip6_output
+ * (ping6 to the peer: "No route to host"; adding the route and the entry by hand made the frames flow).
+ * A neighbour solicitation from the peer creates such an entry inside the kernel (nd6_ns_input ->
+ * nd6_cache_lladdr: REACHABLE with no expiry on an ND6ALT interface), host route included. So when the first IPv6
+ * frame of a peer arrives, one is built from it and handed to the stack ahead of the frame. m starts with the
+ * Ethernet header.
+ */
+void AirportItlwmAWDLInterface::
+seedNeighbor(mbuf_t m)
+{
+    ifnet_t ifp = getBSDInterface();
+    uint8_t head[14 + 40 + 1];
+    if (!ifp || mbuf_pkthdr_len(m) < sizeof(head) || mbuf_copydata(m, 0, sizeof(head), head))
+        return;
+    if (head[12] != 0x86 || head[13] != 0xdd)
+        return;
+    const uint8_t *peerMac = head + 6, *ip6 = head + 14;
+    const uint8_t *peerLL = ip6 + 8;
+    // Neighbour discovery of the peer itself, or a source that is not link-local, teaches nothing.
+    if (IEEE80211_IS_MULTICAST(peerMac) || peerLL[0] != 0xfe || (peerLL[1] & 0xc0) != 0x80 ||
+        (ip6[6] == 58 && head[14 + 40] >= 133 && head[14 + 40] <= 137))
+        return;
+
+    const uint64_t now = hostUs();
+    NdPeer *slot = nullptr, *oldest = &fNdPeers[0];
+    for (unsigned i = 0; i < kNdPeers; i++) {
+        if (fNdPeers[i].us && IEEE80211_ADDR_EQ(fNdPeers[i].mac, peerMac) &&
+            !memcmp(fNdPeers[i].linkLocal, peerLL, sizeof(fNdPeers[i].linkLocal))) {
+            slot = &fNdPeers[i];
+            break;
+        }
+        if (fNdPeers[i].us < oldest->us)
+            oldest = &fNdPeers[i];
+    }
+    if (slot && now - slot->us < kNdSeedIntervalUs) {
+        this->fNdSeedSkipped++;
+        return;
+    }
+    if (!slot)
+        slot = oldest;
+    memcpy(slot->mac, peerMac, 6);
+    memcpy(slot->linkLocal, peerLL, sizeof(slot->linkLocal));
+    slot->us = now;
+
+    // Our own link-local address, as the kernel holds it (it keeps the interface index inside the address).
+    uint8_t ownLL[16] = {};
+    bool haveOwn = false;
+    ifaddr_t *addresses = nullptr;
+    if (ifnet_get_address_list_family(ifp, &addresses, AF_INET6) == 0 && addresses) {
+        for (ifaddr_t *a = addresses; *a && !haveOwn; a++) {
+            struct sockaddr_in6 sin6 = {};
+            if (ifaddr_address(*a, (struct sockaddr *)&sin6, sizeof(sin6)) == 0 && sin6.sin6_family == AF_INET6 &&
+                sin6.sin6_addr.s6_addr[0] == 0xfe && (sin6.sin6_addr.s6_addr[1] & 0xc0) == 0x80) {
+                memcpy(ownLL, &sin6.sin6_addr, sizeof(ownLL));
+                ownLL[2] = ownLL[3] = 0;
+                haveOwn = true;
+            }
+        }
+        ifnet_free_address_list(addresses);
+    }
+    if (!haveOwn) {
+        this->fNdSeedFailed++;
+        slot->us = 0;
+        return;
+    }
+
+    uint8_t ns[14 + 40 + 32] = {};
+    memcpy(ns, &fMac, 6);
+    memcpy(ns + 6, peerMac, 6);
+    ns[12] = 0x86;
+    ns[13] = 0xdd;
+    uint8_t *ip = ns + 14, *icmp = ip + 40;
+    ip[0] = 0x60;
+    ip[5] = 32;                         // payload length
+    ip[6] = 58;                         // ICMPv6
+    ip[7] = 255;                        // hop limit, as neighbour discovery requires
+    memcpy(ip + 8, peerLL, 16);
+    memcpy(ip + 24, ownLL, 16);
+    icmp[0] = 135;                      // neighbour solicitation
+    memcpy(icmp + 8, ownLL, 16);        // for our address
+    icmp[24] = 1;                       // option: source link-layer address
+    icmp[25] = 1;
+    memcpy(icmp + 26, peerMac, 6);
+    uint32_t sum = 32 + 58;             // upper-layer length and next header of the pseudo header
+    for (unsigned i = 0; i < 32; i += 2)
+        sum += (ip[8 + i] << 8) | ip[9 + i];
+    for (unsigned i = 0; i < 32; i += 2)
+        sum += (icmp[i] << 8) | icmp[i + 1];
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    icmp[2] = (uint8_t)(~sum >> 8);
+    icmp[3] = (uint8_t)(~sum);
+
+    mbuf_t pkt = nullptr;
+    if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &pkt) || !pkt) {
+        this->fNdSeedFailed++;
+        slot->us = 0;
+        return;
+    }
+    if (mbuf_copyback(pkt, 0, sizeof(ns), ns, MBUF_DONTWAIT)) {
+        mbuf_freem(pkt);
+        this->fNdSeedFailed++;
+        slot->us = 0;
+        return;
+    }
+    mbuf_pkthdr_setlen(pkt, sizeof(ns));
+    mbuf_pkthdr_setrcvif(pkt, ifp);
+    this->fNdSeeded++;
+    ifnet_stat_increment_in(ifp, 1, sizeof(ns), 0);
+    fDataPlane->deliverRx(pkt);
+    mbuf_freem(pkt);
+    this->publishDataState();
+}
+
+// What arrives on awdl0, as the stack sees it: the last frames, with the IPv6 header and the TCP flags or the ICMPv6
+// type decoded. A peer that never sends neighbour discovery, or whose SYN is retried, shows here.
+void AirportItlwmAWDLInterface::
+recordRxIp(mbuf_t m)
+{
+    constexpr size_t udpPayload = 14 + 40 + 8;
+    constexpr size_t dnsHeaderLength = 12;
+    uint8_t h[udpPayload + dnsHeaderLength] = {};
+    size_t length = mbuf_pkthdr_len(m), n = length < sizeof(h) ? length : sizeof(h);
+    if (n < 14 || mbuf_copydata(m, 0, n, h))
+        return;
+    const bool group = IEEE80211_IS_MULTICAST(h);
+    if (group)
+        this->fRxGroupData++;
+    uint32_t sequence = __sync_add_and_fetch(&this->fRxIpCount, 1);
+    auto *r = &this->fRxIp[(sequence - 1) % AirportItlwmAWDLInterface::kRxIpRecords];
+    __atomic_store_n(&r->sequence, 0, __ATOMIC_RELEASE);
+    r->us = hostUs();
+    memcpy(r->dst, h, 6);
+    memcpy(r->src, h + 6, 6);
+    r->ethType = (uint16_t)((h[12] << 8) | h[13]);
+    r->len = (uint16_t)(length > 0xffff ? 0xffff : length);
+    r->nextHeader = r->type = r->flags = 0;
+    r->dnsQr = 0;
+    r->srcPort = r->dstPort = 0;
+    if (r->ethType == 0x86dd && n >= 14 + 40) {
+        r->nextHeader = h[14 + 6];
+        if (r->nextHeader == 6 && n >= 14 + 40 + 14) {
+            r->srcPort = (uint16_t)((h[54] << 8) | h[55]);
+            r->dstPort = (uint16_t)((h[56] << 8) | h[57]);
+            r->flags = h[14 + 40 + 13];
+        } else if (r->nextHeader == 17 && n >= 14 + 40 + 4) {
+            r->srcPort = (uint16_t)((h[54] << 8) | h[55]);
+            r->dstPort = (uint16_t)((h[56] << 8) | h[57]);
+            if (group && r->dstPort == 5353) {
+                this->fRxGroupUdp5353++;
+                if (n >= udpPayload + dnsHeaderLength &&
+                    ((h[58] << 8) | h[59]) >= 8 + dnsHeaderLength) {
+                    memcpy(r->ip6Dst, h + 14 + 24, sizeof(r->ip6Dst));
+                    r->dnsQr = (h[udpPayload + 2] & 0x80) ? 2 : 1;
+                }
+            }
+        } else if (r->nextHeader == 58 && n > 14 + 40) {
+            r->type = h[14 + 40];
+        }
+    }
+    __atomic_store_n(&r->sequence, sequence, __ATOMIC_RELEASE);
+}
+
+int AirportItlwmAWDLInterface::
+receiveData(mbuf_t m, ieee80211com *ic, const ieee80211_rxinfo *rxi)
+{
+    if (!awDataAllowed() || !dataPlaneActive())
+        return 0;
+    if (mbuf_pullup(&m, mbuf_pkthdr_len(m) < 64 ? mbuf_pkthdr_len(m) : 64) != 0 || !m) {
+        fDataRxBad++;
+        return 1;   // mbuf_pullup freed it
+    }
+    if (ic && ic->ic_awdl_crypto &&
+        (mtod(m, struct ieee80211_frame *)->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
+        int err = ic->ic_awdl_crypto(ic, &m, 0);
+        if (err || !m) {
+            fDataRxBad++;
+            if (m)
+                mbuf_freem(m);
+            return 1;
+        }
+    }
+    const uint8_t *p = (const uint8_t *)mbuf_data(m);
+    size_t len = mbuf_len(m);
+    const struct ieee80211_frame *wh = (const struct ieee80211_frame *)p;
+    size_t hdr = sizeof(*wh);
+    const auto notePeer = [&](const uint8_t *source) {
+        const uint8_t channel = ic && ic->ic_awdl_listen_home && rxi ?
+            awdlChannelIndex(ic, rxi->rxi_chan, rxi->rxi_band) : 0;
+        if (channel && !(ic->ic_channels[channel].ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC)))
+            notePeerChannel(source, channel);
+    };
+    static const uint8_t kSnap[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2 };
+    static const uint8_t kLlwSnap[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
+#ifdef AIRPORT_WCL
+    auto *llw = fController ? fController->fLLWBsdIf : nullptr;
+    ifnet_t llwIf = llw && llw->bsdRegistrationComplete() &&
+        llw->bsdRegistrationResult() == kIOReturnSuccess ? llw->getIfnet() : nullptr;
+#else
+    // Sonoma: this build has no llw0 companion interface.
+    ifnet_t llwIf = nullptr;
+#endif
+    ifnet_t awdlIf = getBSDInterface();
+    const auto deliver = [&](mbuf_t frame, const uint8_t *ethernetHeader) {
+        const bool submitted = fDataPlane->deliverRx(frame);
+        if (submitted && fNativePeerCache && IEEE80211_ADDR_EQ(ethernetHeader, &fMac))
+            notePeerCacheData(ethernetHeader + IEEE80211_ADDR_LEN, hostUs());
+        mbuf_freem(frame);
+        if (!submitted)
+            publishDataState();
+    };
+    if (ieee80211_has_qos(wh)) {
+        hdr = ieee80211_get_hdrlen(wh);
+        if (len < hdr) {
+            fDataRxBad++;
+            mbuf_freem(m);
+            return 1;
+        }
+        const uint16_t qos = ieee80211_get_qos(wh);
+        if (qos & IEEE80211_QOS_AMSDU) {
+            bool deliveredAWDL = false;
+            size_t offset = hdr, total = mbuf_pkthdr_len(m);
+            while (offset + 22 <= total) {
+                uint8_t subhdr[30];
+                if (mbuf_copydata(m, offset, 22, subhdr) != 0) {
+                    fDataRxBad++;
+                    break;
+                }
+                size_t sublen = (subhdr[12] << 8) | subhdr[13];
+                if (sublen < 8 || offset + 14 + sublen > total) {
+                    fDataRxBad++;
+                    break;
+                }
+                const bool lowLatency = memcmp(subhdr + 14, kLlwSnap, sizeof(kLlwSnap)) == 0;
+                const size_t payloadOffset = lowLatency ? 22 : 30;
+                const size_t consumed = 14 + sublen;
+                if (lowLatency ? !llwIf :
+                    (sublen < 16 || memcmp(subhdr + 14, kSnap, sizeof(kSnap)) ||
+                     subhdr[20] != 0x08 || subhdr[21] != 0x00 ||
+                     mbuf_copydata(m, offset + 22, 8, subhdr + 22) != 0)) {
+                    fDataRxBad++;
+                    offset += (consumed + 3) & ~size_t(3);
+                    continue;
+                }
+                ifnet_t inputIf = lowLatency ? llwIf : awdlIf;
+                mbuf_t sub = nullptr;
+                if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &sub) || !sub) {
+                    fDataRxNoBuf++;
+                    break;
+                }
+                uint8_t eh[14];
+                memcpy(eh, subhdr, 12);
+                eh[12] = lowLatency ? subhdr[20] : subhdr[28];
+                eh[13] = lowLatency ? subhdr[21] : subhdr[29];
+                int err = mbuf_copyback(sub, 0, sizeof(eh), eh, MBUF_DONTWAIT);
+                size_t payload = sublen - (lowLatency ? 8 : 16);
+                uint8_t chunk[512];
+                for (size_t pos = 0; !err && pos < payload;) {
+                    size_t n = MIN(sizeof(chunk), payload - pos);
+                    err = mbuf_copydata(m, offset + payloadOffset + pos, n, chunk);
+                    if (!err)
+                        err = mbuf_copyback(sub, sizeof(eh) + pos, n, chunk, MBUF_DONTWAIT);
+                    pos += n;
+                }
+                if (err) {
+                    mbuf_freem(sub);
+                    fDataRxBad++;
+                    break;
+                }
+                mbuf_pkthdr_setlen(sub, sizeof(eh) + payload);
+                if (inputIf)
+                    mbuf_pkthdr_setrcvif(sub, inputIf);
+                notePeer(eh + 6);
+                if (!lowLatency) {
+                    deliveredAWDL = true;
+                    fDataRx++;
+                    fDataRxLastLen = (uint32_t)mbuf_pkthdr_len(sub);
+                    fDataRxLastType = (uint16_t)((eh[12] << 8) | eh[13]);
+                    seedNeighbor(sub);
+                    recordRxIp(sub);
+                }
+                if (inputIf)
+                    ifnet_stat_increment_in(inputIf, 1, (u_int32_t)mbuf_pkthdr_len(sub), 0);
+                if (lowLatency) {
+#ifdef AIRPORT_WCL
+                    llw->inputPacket(sub, (UInt32)mbuf_pkthdr_len(sub), 0, sub);
+#else
+                    mbuf_freem(sub);
+#endif
+                } else {
+                    deliver(sub, eh);
+                }
+                offset += (consumed + 3) & ~size_t(3);
+            }
+            if (deliveredAWDL) {
+                fDataRxAmsdu++;
+                publishDataState();
+            }
+            mbuf_freem(m);
+            return 1;
+        }
+    }
+    if (len >= hdr + 8 && !memcmp(p + hdr, kLlwSnap, sizeof(kLlwSnap))) {
+        if (!llwIf) {
+            fDataRxBad++;
+            mbuf_freem(m);
+            return 1;
+        }
+        uint8_t ethType[2] = { p[hdr + 6], p[hdr + 7] };
+        uint8_t dst[6], src[6];
+        memcpy(dst, wh->i_addr1, 6);
+        memcpy(src, wh->i_addr2, 6);
+        notePeer(src);
+        mbuf_adj(m, (int)(hdr + 8 - 14));
+        uint8_t *eh = (uint8_t *)mbuf_data(m);
+        memcpy(eh, dst, 6);
+        memcpy(eh + 6, src, 6);
+        eh[12] = ethType[0];
+        eh[13] = ethType[1];
+        mbuf_pkthdr_setrcvif(m, llwIf);
+        ifnet_stat_increment_in(llwIf, 1, (u_int32_t)mbuf_pkthdr_len(m), 0);
+#ifdef AIRPORT_WCL
+        llw->inputPacket(m, (UInt32)mbuf_pkthdr_len(m), 0, m);
+#else
+        mbuf_freem(m);
+#endif
+        return 1;
+    }
+    const size_t llc = 8, awdlHdr = 8;
+    if (len < hdr + llc + awdlHdr || memcmp(p + hdr, kSnap, sizeof(kSnap)) ||
+        p[hdr + 6] != 0x08 || p[hdr + 7] != 0x00) {
+        fDataRxBad++;
+        mbuf_freem(m);
+        return 1;
+    }
+    const uint8_t *ad = p + hdr + llc;
+    uint8_t ethType[2] = { ad[6], ad[7] };
+    uint8_t dst[6], src[6];
+    notePeer(wh->i_addr2);
+    memcpy(dst, wh->i_addr1, 6);
+    memcpy(src, wh->i_addr2, 6);
+
+    // Keep 14 bytes of the stripped headers for the Ethernet header.
+    size_t strip = hdr + llc + awdlHdr - 14;
+    mbuf_adj(m, (int)strip);
+    uint8_t *eh = (uint8_t *)mbuf_data(m);
+    memcpy(eh, dst, 6);
+    memcpy(eh + 6, src, 6);
+    eh[12] = ethType[0];
+    eh[13] = ethType[1];
+    if (awdlIf)
+        mbuf_pkthdr_setrcvif(m, awdlIf);
+    fDataRx++;
+    fDataRxLastLen = (uint32_t)mbuf_pkthdr_len(m);
+    fDataRxLastType = (uint16_t)((ethType[0] << 8) | ethType[1]);
+    seedNeighbor(m);
+    recordRxIp(m);
+    deliver(m, eh);
+    if (fDataRx <= 4 || (fDataRx & 0x1f) == 0)
+        publishDataState();
+    return 1;
+}
+
+// Stage 2c is opt-in while it is being brought up: a test machine boot-looped
+// with it always on. Without -itlawdlaw awdl0 only receives action frames.
+// Stage 2b, also opt-in: visit the social channel when the station is not on it.
+static bool awListenAllowed()
+{
+    static int allowed = -1;
+    if (allowed < 0) {
+        int v;
+        allowed = itlAWDLBootFlag("-itlawdllisten") ? 1 : 0;
+    }
+    return allowed == 1;
+}
+
+// Diagnostic: itlawdllistench=<n> sends every listen dwell to channel n
+// instead of the AW slot channel, e.g. the channel the phone sits on.
+static unsigned awListenChannelOverride()
+{
+    static int chan = -1;
+    if (chan < 0) {
+        int v = 0;
+        chan = PE_parse_boot_argn("itlawdllistench", &v, sizeof(v)) && v > 0 && v <= 196 ? v : 0;
+    }
+    return (unsigned)chan;
+}
+
+// -itlawdlhunt (diagnostic): while no peer has been heard, spend most of the time on the
+// social channels in turn instead of the sparse slots of our own sequence.
+static bool awHuntAllowed()
+{
+    static int allowed = -1;
+    if (allowed < 0) {
+        int v = 0;
+        allowed = itlAWDLBootFlag("-itlawdlhunt") ? 1 : 0;
+    }
+    return allowed == 1;
+}
+
+// -itlawdlnopeerlisten turns off listening on the tracked peer's channel in
+// slots where our own sequence stays home.
+static bool awPeerListenAllowed()
+{
+    static int allowed = -1;
+    if (allowed < 0) {
+        int v = 0;
+        allowed = PE_parse_boot_argn("-itlawdlnopeerlisten", &v, sizeof(v)) ? 0 : 1;
+    }
+    return allowed == 1;
+}
+
+// Stage 4: AWDL data frames to and from awdl0's Skywalk queues.
+static bool awDataAllowed()
+{
+    static int allowed = -1;
+    if (allowed < 0) {
+        int v;
+        allowed = itlAWDLBootFlag("-itlawdldata") ? 1 : 0;
+    }
+    return allowed == 1;
+}
+
+// Stage 3: transmit AWDL frames during the listen dwells.
+static bool awTxAllowed()
+{
+    static int allowed = -1;
+    if (allowed < 0) {
+        int v;
+        allowed = itlAWDLBootFlag("-itlawdltx") ? 1 : 0;
+    }
+    return allowed == 1;
+}
+
+// Report the transmit status of a unicast action frame (see the member comment). Part of -itlawdl; the single flag
+// -itlawdlumiack still works on its own.
+static bool awUmiAckAllowed()
+{
+    static int allowed = -1;
+    if (allowed < 0)
+        allowed = itlAWDLBootFlag("-itlawdlumiack") ? 1 : 0;
+    return allowed == 1;
+}
+
+static bool awTimelineAllowed()
+{
+    static int allowed = -1;
+    if (allowed < 0) {
+        int v;
+        allowed = itlAWDLBootFlag("-itlawdlaw") ? 1 : 0;
+    }
+    return allowed == 1;
+}
+
+#pragma mark - receive path, mirrors AppleBCMWLANProximityInterface::handleActionFrame_rx
+
+#if __IO80211_TARGET == __MAC_15_2
+// Sequoia: IO80211Buffer has no virtual methods (plain exports), the pool is the controller's, and
+// bpfTapInput takes over the buffer.
+typedef IO80211BufferPool AWDLBufferPoolABI;
+typedef IO80211Buffer AWDLBufferABI;
+static inline AWDLBufferPoolABI *awdlMgmtPool(IO80211VirtualInterface *, IO80211Controller *c) { return itlGetMgmtFramePool(c); }
+static inline AWDLBufferABI *awdlBufGet(AWDLBufferPoolABI *pool) { return pool->getBuffer(); }
+static inline size_t awdlBufCapacity(AWDLBufferABI *b) { return b->getCapacity(); }
+static inline uint8_t *awdlBufBytes(AWDLBufferABI *b) { return (uint8_t *)b->getBytesNoCopy(); }
+static inline void awdlBufSetLength(AWDLBufferABI *b, size_t n) { b->setLength(n); }
+static inline void awdlBufReturn(AWDLBufferABI *b) { b->returnBuffer(); }
+static inline void awdlBufSubmit(IO80211VirtualInterface *i, AWDLBufferABI *b, void *meta, size_t n)
+{
+    itlSubmitMgmtFrame(i, b, 12, meta, n);
+}
+#elif __IO80211_TARGET == __MAC_14_4 || __IO80211_TARGET == __MAC_14_0
+// Sonoma: IO80211Buffer has no virtual methods, and the management frame pool lives
+// on the virtual interface (IO80211VirtualInterface::getMgmtFramePool).
+typedef IO80211BufferPool AWDLBufferPoolABI;
+typedef IO80211Buffer AWDLBufferABI;
+static inline AWDLBufferPoolABI *awdlMgmtPool(IO80211VirtualInterface *i, IO80211Controller *) { return itlGetMgmtFramePool(i); }
+static inline AWDLBufferABI *awdlBufGet(AWDLBufferPoolABI *pool) { return pool->getBuffer(); }
+static inline size_t awdlBufCapacity(AWDLBufferABI *b) { return b->getCapacity(); }
+static inline uint8_t *awdlBufBytes(AWDLBufferABI *b) { return (uint8_t *)b->getBytesNoCopy(); }
+static inline void awdlBufSetLength(AWDLBufferABI *b, size_t n) { b->setLength(n); }
+static inline void awdlBufReturn(AWDLBufferABI *b) { b->returnBuffer(); }
+static inline void awdlBufSubmit(IO80211VirtualInterface *i, AWDLBufferABI *b, void *meta, size_t n)
+{
+    itlSubmitMgmtFrame(i, b, 12, meta, n);
+}
+#else
+// IO80211BufferPool / IO80211Buffer vtable slots (Tahoe KC, address point relative).
+enum : size_t {
+    kPoolGetBuffer   = 0x118,
+    kBufReturn       = 0x118,
+    kBufSetLength    = 0x138,
+    kBufGetCapacity  = 0x140,
+    kBufGetBytes     = 0x158,
+};
+template <typename R, typename... A>
+static inline R vcall(const void *obj, size_t slot, A... args)
+{
+    auto fn = *reinterpret_cast<R (* const *)(const void *, A...)>(*reinterpret_cast<const uint8_t * const *>(obj) + slot);
+    return fn(obj, args...);
+}
+static inline AWDLBufferPoolABI *awdlMgmtPool(IO80211VirtualInterface *i, IO80211Controller *)
+{
+    return IO80211VirtualInterface_getMgmtFramePool(i);
+}
+static inline AWDLBufferABI *awdlBufGet(AWDLBufferPoolABI *pool) { return vcall<AWDLBufferABI *>(pool, kPoolGetBuffer); }
+static inline size_t awdlBufCapacity(AWDLBufferABI *b) { return vcall<size_t>(b, kBufGetCapacity); }
+static inline uint8_t *awdlBufBytes(AWDLBufferABI *b) { return vcall<uint8_t *>(b, kBufGetBytes); }
+static inline void awdlBufSetLength(AWDLBufferABI *b, size_t n) { vcall<void>(b, kBufSetLength, n); }
+static inline void awdlBufReturn(AWDLBufferABI *b) { vcall<void>(b, kBufReturn); }
+static inline void awdlBufSubmit(IO80211VirtualInterface *i, AWDLBufferABI *b, void *meta, size_t n)
+{
+    IO80211VirtualInterface_bpfTapInput(i, b, 12, meta, n);
+}
+#endif
+
+// Metadata AppleBCMWLANProximityInterface passes to bpfTapInput (0x48 bytes).
+struct AWDLRxMeta {
+    uint8_t  addr[6];          // 0x00 transmitter
+    uint8_t  pad0[6];
+    apple80211_channel chan;   // 0x0c
+    uint8_t  pad1[0x28 - 0x18];
+    uint32_t rate;             // 0x28
+    int32_t  rssi;             // 0x2c, peer manager drops new peers below a threshold
+    uint32_t tsf;              // 0x30 receive timestamp (us)
+    uint8_t  pad2[0x48 - 0x34];
+};
+static_assert(sizeof(AWDLRxMeta) == 0x48, "AWDL rx meta size");
+static_assert(offsetof(AWDLRxMeta, chan) == 0x0c, "AWDL rx meta chan");
+static_assert(offsetof(AWDLRxMeta, rssi) == 0x2c, "AWDL rx meta rssi");
+
+// Category 127, OUI 00:17:f2, type 8 (AWDL), version 0: checked by
+// IO80211AWDLPeerManager::actionFrameHasCorrectOUI over the first 16 bytes.
+static const uint8_t kAWDLFixedHeaderLen = 16;
+
+static size_t awdlType2TLVHex(const uint8_t *bytes, size_t length, char *hex, size_t hexLength,
+    size_t &type2Length)
+{
+    size_t offset = 0, written = 0;
+    type2Length = 0;
+    hex[0] = 0;
+    while (offset + 3 <= length) {
+        const size_t tlvLength = bytes[offset + 1] | (bytes[offset + 2] << 8);
+        const size_t totalLength = 3 + tlvLength;
+        if (totalLength > length - offset)
+            break;
+        if (bytes[offset] == 2) {
+            type2Length += totalLength;
+            for (size_t i = 0; i < totalLength && written + 2 < hexLength; i++)
+                written += snprintf(hex + written, hexLength - written, "%02x", bytes[offset + i]);
+        }
+        offset += totalLength;
+    }
+    return offset;
+}
+
+void AirportItlwmAWDLInterface::
+recordRxMIServiceTLVs(const uint8_t *af, size_t len, const uint8_t *src, uint8_t channel, uint64_t rxUs)
+{
+    if (len < kAWDLFixedHeaderLen || af[6] != 3)
+        return;
+    char hex[1025], value[1400], address[24];
+    size_t type2Length = 0;
+    const size_t parsed = awdlType2TLVHex(af + kAWDLFixedHeaderLen,
+        len - kAWDLFixedHeaderLen, hex, sizeof(hex), type2Length);
+    snprintf(address, sizeof(address), "%s", ether_sprintf(src));
+    const size_t hexBytes = strlen(hex) / 2;
+    snprintf(value, sizeof(value),
+        "seq=%llu uptime_us=%llu peer=%s channel=%u payload_len=%zu type2_len=%zu stored=%zu%s hex=%s",
+        (unsigned long long)++fRxMIServiceFrames, (unsigned long long)rxUs, address,
+        channel, len - kAWDLFixedHeaderLen, type2Length, hexBytes,
+        parsed == len - kAWDLFixedHeaderLen ? "" : " malformed_or_truncated", hex);
+    setProperty("AWDLRxMIServiceLast", value);
+    setProperty("AWDLRxMIServiceFrames", fRxMIServiceFrames, 64);
+}
+
+void AirportItlwmAWDLInterface::
+noteRxGap(const uint8_t *src, uint64_t nowUs)
+{
+    RxGap *e = nullptr, *oldest = &fRxGap[0];
+    for (unsigned i = 0; i < kRxGapSlots; i++) {
+        if (!memcmp(fRxGap[i].mac, src, 6) && fRxGap[i].lastUs) {
+            e = &fRxGap[i];
+            break;
+        }
+        if (fRxGap[i].lastUs < oldest->lastUs)
+            oldest = &fRxGap[i];
+    }
+    if (e) {
+        uint64_t gap = nowUs - e->lastUs;
+        if (gap > e->maxGapUs)
+            e->maxGapUs = gap;
+        if (gap > 6000000)
+            e->over6s++;
+    } else {
+        e = oldest;
+        memset(e, 0, sizeof(*e));
+        memcpy(e->mac, src, 6);
+    }
+    e->lastUs = nowUs;
+    e->count++;
+}
+
+enum : uint8_t {
+    kTxPendingPSF = 1 << 0,
+    kTxPendingData = 1 << 1,
+    kTxPendingMI = 1 << 2,
+    kTxPendingBA = 1 << 3,
+};
+
+int AirportItlwmAWDLInterface::
+inputActionFrame(const uint8_t *frame, size_t len, const ieee80211_rxinfo *rxi)
+{
+    auto *ic = fController->fHalService->get80211Controller();
+    const uint8_t channel = awdlChannelIndex(ic, rxi->rxi_chan, rxi->rxi_band);
+    if (len < sizeof(struct ieee80211_frame))
+        return 0;
+    const auto *wh = reinterpret_cast<const struct ieee80211_frame *>(frame);
+    const size_t hdr = ieee80211_get_hdrlen(wh);
+    if (len < hdr)
+        return 0;
+    const uint8_t *af = frame + hdr;
+    if (len >= hdr + 9 && af[0] == IEEE80211_CATEG_BA &&
+        af[1] == IEEE80211_ACTION_ADDBA_REQ) {
+        // A directed ADDBA can be the first frame we hear from this peer.
+        if (channel) {
+            notePeerChannel(wh->i_addr2, channel);
+            if (ic->ic_awdl_service_ba && fAWRunning && fTxTimer &&
+                channel == fTxChan && hostUs() < fTxEndUs) {
+                fTxPending |= kTxPendingBA;
+                scheduleTxTimer();
+            }
+        }
+        return 0;
+    }
+    if (len < hdr + kAWDLFixedHeaderLen)
+        return 0;
+    // The firmware path delivers the frame body, starting at the category byte.
+    if (af[0] != 127 || af[1] != 0x00 || af[2] != 0x17 || af[3] != 0xf2 || af[4] != 0x08)
+        return 0;
+
+    const size_t payload = len - hdr;
+    const bool timeline = awTimelineAllowed();
+    const uint64_t rxUs = timeline ? hostRxUs(rxi) : 0;
+    syncFromFrame(af, payload, wh->i_addr2, rxUs);
+    recordRxMIServiceTLVs(af, payload, wh->i_addr2, rxi->rxi_chan, rxUs);
+    const bool receivedOn6GHz = rxi->rxi_band == IEEE80211_CHAN_6GHZ;
+    const unsigned listenChannel = receivedOn6GHz ? 0 : rxi->rxi_chan;
+    trackPeer(af, payload, wh->i_addr2, rxUs, channel);
+
+    fRxAF++;
+    noteRxGap(wh->i_addr2, hostUs());
+    uint64_t *chanCount = listenChannel == 6 ? &fRxAFChan6 :
+        listenChannel == 44 ? &fRxAFChan44 :
+        listenChannel == 149 ? &fRxAFChan149 : &fRxAFChanOther;
+    if (listenChannel == 161)
+        fRxAFChan161++;
+    bool firstOnChan = (*chanCount)++ == 0;
+    // A frame on a social channel is rare and is the result 2b is looking for.
+    bool socialChan = chanCount != &fRxAFChanOther;
+    const bool groupSync = IEEE80211_IS_MULTICAST(wh->i_addr1) && (af[6] == 0 || af[6] == 3);
+    AWDLBufferPoolABI *pool = awdlMgmtPool(this, fController);
+    AWDLBufferABI *buf = pool ? awdlBufGet(pool) : nullptr;
+    if (buf && payload > awdlBufCapacity(buf)) {
+        awdlBufReturn(buf);
+        buf = nullptr;
+    }
+    if (!buf)
+        fRxAFDropped++;
+    else if (groupSync)
+        fRxGroupSync++;
+
+    const auto publishRx = [&] {
+        if (firstOnChan || socialChan || groupSync || fRxAF <= 8 || (fRxAF & 0xf) == 0) {
+            publishListenState();
+            setProperty("AWDLRxFrames", fRxAF, 64);
+            setProperty("AWDLRxDropped", fRxAFDropped, 64);
+            setProperty("AWDLRxLastChannel", rxi->rxi_chan, 32);
+        }
+    };
+    if (!buf) {
+        publishRx();
+        return 1;
+    }
+    // Copied verbatim: bytes 8..15 are phy_tx_time / target_tx_time, which the
+    // peer manager uses for time sync.
+    memcpy(awdlBufBytes(buf), af, payload);
+    awdlBufSetLength(buf, payload);
+
+    AWDLRxMeta meta = {};
+    memcpy(meta.addr, wh->i_addr2, sizeof(meta.addr));
+    meta.chan.version = APPLE80211_VERSION;
+    meta.chan.channel = rxi->rxi_chan;
+    const bool receivedOn2GHz = rxi->rxi_band ?
+        rxi->rxi_band == IEEE80211_CHAN_2GHZ : rxi->rxi_chan <= 14;
+    const uint32_t bandFlag = receivedOn6GHz ? APPLE80211_C_FLAG_6GHZ :
+        receivedOn2GHz ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ;
+    meta.chan.flags = APPLE80211_C_FLAG_20MHZ | bandFlag;
+    // rxi_rssi is normalized to 0..67 (dBm - IWX_MIN_DBM); the peer manager
+    // compares dBm against its threshold.
+    meta.rssi = rxi->rxi_rssi - 100;
+    // Same clock as the AW start times we report: the peer manager subtracts
+    // one from the other (IO80211AWDLPeer::calculatePeerTimeDiff).
+    meta.tsf = timeline ? (uint32_t)rxUs : rxi->rxi_tstamp;
+
+    if (fRxAF <= 8 || (fRxAF & 0xff) == 0) {
+        // Fixed header bytes 5..7 (version, subtype, reserved) of real frames.
+        char hv[8];
+        snprintf(hv, sizeof(hv), "%02x%02x%02x", af[5], af[6], af[7]);
+        setProperty("AWDLRxHdrVer", hv);
+    }
+    // Consumes buf (peer manager input + bpf, then returnBuffer).
+    awdlBufSubmit(this, buf, &meta, sizeof(meta));
+    publishRx();
+    return 1;
+}
+
+#pragma mark - availability window timeline (host side of the firmware AW engine)
+
+// Layout as read by AppleBCMWLANProximityInterface::buildAWDLChanSequence and
+// IO80211AWDLPeerManager::setAwdlChannelSequence (the header's struct is stale):
+// +5 entry count, +6 encoding, +7 step count (presence mode - 1),
+// +12 entries of apple80211_channel (12 bytes each). 400 bytes in total.
+enum : size_t {
+    kChanSeqCount = 5,
+    kChanSeqStep = 7,
+    kChanSeqEntries = 12,
+    kChanSeqMax = 32,
+};
+
+// Payloads of the AW messages, as built by AppleBCMWLANProximityInterface::
+// handleAvailabilityWindowStart/End and read by IO80211AWDLPeerManager::
+// reportDataPathEvents / monitorTimeline / logAWStart / logAWEnd. Times are
+// big-endian microseconds; the peer manager subtracts the AW start time from
+// the rx timestamp in the action frame meta, so both use hostUs().
+// Posted through IO80211VirtualInterface::postMessage, which hands them to
+// reportDataPathEvents -> IO80211AWDLPeerManager::reportDataPathEvents.
+enum : unsigned int {
+    kAWDLMsgAWStart = 41,
+    kAWDLMsgAWExtension = 42,
+    kAWDLMsgAWEnd = 43,
+};
+
+struct AWDLAWStartEvent {
+    uint32_t seq;              // 0x00 AW sequence number (AWSeqNum)
+    uint32_t role;             // 0x04 1 master, 2 slave, 3 non-election master
+    uint8_t  master[6];        // 0x08 master we are synced to
+    uint8_t  topMaster[6];     // 0x0e root of the sync tree
+    uint32_t startUsBE;        // 0x14 AW start time
+    apple80211_channel chan;   // 0x18 channel of this slot
+} __attribute__((packed));
+static_assert(sizeof(AWDLAWStartEvent) == 0x24, "AW start event size");
+
+struct AWDLAWEndEvent {
+    uint32_t extCount;         // 0x00
+    uint32_t endUsBE;          // 0x04 AW end time
+    uint8_t  pad[0x28 - 8];    // 0x08 extension and CCA statistics
+} __attribute__((packed));
+static_assert(sizeof(AWDLAWEndEvent) == 0x28, "AW end event size");
+
+static const uint8_t kAWDLSyncParamsTLV = 4;
+static const uint8_t kAWDLChanSeqTLV = 18;
+static const int64_t kTimerEarlyUs = 2000;     // timer may fire this much early
+// Recover a listen timer this long after its scheduled work-loop callback.
+static const uint64_t kListenAlignedGraceUs = 24 * 1000;
+
+static uint64_t hostUs()
+{
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+
+uint64_t AirportItlwmAWDLInterface::
+hostRxUs(const ieee80211_rxinfo *rxi)
+{
+    uint64_t now = hostUs();
+    if (!rxi->rxi_tstamp)
+        return now;
+    // The NIC TSF and the host clock drift slowly and the TSF can jump when it
+    // follows the AP. Track the smallest host-minus-TSF offset (least rx
+    // latency), let it creep up slowly for drift and reset on large jumps.
+    uint32_t off = (uint32_t)now - rxi->rxi_tstamp;
+    int32_t diff = (int32_t)(off - fTsfOffset);
+    if (!fTsfValid || diff < 0 || diff > 20000) {
+        fTsfOffset = off;
+        fTsfValid = true;
+    } else {
+        fTsfOffset += diff < 20 ? diff : 20;
+    }
+    uint32_t latency = off - fTsfOffset;
+    return latency < 1000000 ? now - latency : now;
+}
+
+uint16_t AirportItlwmAWDLInterface::
+presenceMode() const
+{
+    if (!isSyncMaster() && fMasterPresenceMode)
+        return fMasterPresenceMode;
+    // The peer manager steps AWSeqNum by its presence mode per channel slot and
+    // tells us that through the channel sequence step count.
+    if (fChanSeqValid && fChanSeq[kChanSeqStep] < 16)
+        return fChanSeq[kChanSeqStep] + 1;
+    if (fPresenceMode >= 1 && fPresenceMode <= 16)
+        return fPresenceMode;
+    return 4;
+}
+
+uint64_t AirportItlwmAWDLInterface::
+slotUs() const
+{
+    if (!isSyncMaster() && fMasterSlotUs)
+        return fMasterSlotUs;
+    uint32_t period = fSyncParams.availability_window_period;
+    if (period < 4 || period > 64)
+        period = 16;
+    return (uint64_t)period * presenceMode() * 1024;
+}
+
+bool AirportItlwmAWDLInterface::
+isSyncMaster() const
+{
+    static const ether_addr zero = {};
+    return !memcmp(&fSyncMaster, &zero, sizeof(zero)) || !memcmp(&fSyncMaster, &fMac, sizeof(fMac));
+}
+
+void AirportItlwmAWDLInterface::
+startAWTimeline()
+{
+    if (fAWRunning || !fAWTimer || !awTimelineAllowed())
+        return;
+    uint64_t now = hostUs();
+    uint16_t pm = presenceMode();
+    // Free run until a master is programmed; any non-zero start works, the
+    // peer manager only flags a sequence number stuck at 0.
+    fRefUs = now;
+    fRefSeq = (uint16_t)(((now / 1000) & 0x3fff) / pm * pm + pm);
+    fMasterPresenceMode = 0;
+    fMasterSlotUs = 0;
+    fLastValid = false;
+    fInAW = false;
+    fAWRunning = true;
+    fMasterResyncPending = false;
+    fHuntStartUs = fHuntNextUs = fListenNextTxStartUs = fListenNextEndUs = fListenNextHuntGapUs = 0;
+    fListenNextResumeUs = 0;
+    fInfraNextRocUs = 0;
+    publishAWDLAddress();
+    AWDL_LOG("seq %u slot %llu us", fRefSeq, slotUs());
+    scheduleNextAW(now);
+    if (awDataAllowed() && awListenAllowed())
+        scheduleAlignedListen(now);
+    publishSyncState();
+}
+
+void AirportItlwmAWDLInterface::
+stopForPowerOff()
+{
+    fSyncEnabled = false;
+    setProperty("AWDLSyncEnabled", false);
+    stopAWTimeline(false);
+}
+
+void AirportItlwmAWDLInterface::
+stopAWTimeline(bool stopRadio)
+{
+    if (!fAWRunning)
+        return;
+    fAWRunning = false;
+    fMasterResyncPending = false;
+    if (fAWTimer)
+        fAWTimer->cancelTimeout();
+    fListenAlignedActive = false;
+    fListenAlignedAtUs = 0;
+    fAwaitingMasterSync = false;
+    fMasterPresenceMode = 0;
+    fMasterSlotUs = 0;
+    memset(&fSyncParent, 0, sizeof(fSyncParent));
+    memset(&fSyncMaster, 0, sizeof(fSyncMaster));
+    memset(fPeers, 0, sizeof(fPeers));
+    fListenPeer = 0;
+    fTxPeerUs = 0;
+    memset(fPendingUnicastMI, 0, sizeof(fPendingUnicastMI));
+    fTxUnicastMIUs = fPeerPauseUs = 0;
+    fUmiAckCount = 0;
+    if (fUmiAckTimer)
+        fUmiAckTimer->cancelTimeout();
+    if (fController) {
+        if (ieee80211com *ic = fController->fHalService->get80211Controller()) {
+            ic->ic_awdl_want_data = 0;
+            memset(ic->ic_awdl_peer_channel_slots, 0, sizeof(ic->ic_awdl_peer_channel_slots));
+            memset(ic->ic_awdl_local_channel_slots, 0, sizeof(ic->ic_awdl_local_channel_slots));
+            if (stopRadio && ic->ic_awdl_stop)
+                ic->ic_awdl_stop(ic);
+        }
+    }
+    if (fListenTimer)
+        fListenTimer->cancelTimeout();
+    fTxPending = 0;
+    fTxEndUs = fPeerPauseUs = 0;
+    if (fTxTimer)
+        fTxTimer->cancelTimeout();
+    // Nothing can leave without the timeline; do not send stale frames later.
+    clearLowLatencyData();
+    if (fInAW) {
+        AWDLAWEndEvent end = {};
+        end.endUsBE = OSSwapHostToBigInt32((uint32_t)hostUs());
+        postMessage(kAWDLMsgAWEnd, &end, sizeof(end), true);
+    }
+    fInAW = false;
+    AWDL_LOG("starts %llu syncs %llu", fAWStarts, fSyncUpdates);
+    publishSyncState();
+}
+
+void AirportItlwmAWDLInterface::
+teardownAW()
+{
+    const bool wasRunning = fAWRunning;
+    fAWRunning = false;
+    fMasterResyncPending = false;
+    fListenAlignedActive = false;
+    fListenAlignedAtUs = 0;
+    if (wasRunning && fController) {
+        ieee80211com *ic = fController->fHalService->get80211Controller();
+        if (ic->ic_awdl_stop)
+            ic->ic_awdl_stop(ic);
+    }
+    if (fListenTimer) {
+        fListenTimer->cancelTimeout();
+        if (fListenTimer->getWorkLoop())
+            fListenTimer->getWorkLoop()->removeEventSource(fListenTimer);
+        OSSafeReleaseNULL(fListenTimer);
+    }
+    fTxPending = 0;
+    memset(fPendingUnicastMI, 0, sizeof(fPendingUnicastMI));
+    fTxUnicastMIUs = fPeerPauseUs = 0;
+    clearLowLatencyData();
+    if (fTxTimer) {
+        fTxTimer->cancelTimeout();
+        if (fTxTimer->getWorkLoop())
+            fTxTimer->getWorkLoop()->removeEventSource(fTxTimer);
+        OSSafeReleaseNULL(fTxTimer);
+    }
+    if (fPeerCacheTimer) {
+        fPeerCacheTimer->cancelTimeout();
+        if (fPeerCacheTimer->getWorkLoop())
+            fPeerCacheTimer->getWorkLoop()->removeEventSource(fPeerCacheTimer);
+        OSSafeReleaseNULL(fPeerCacheTimer);
+    }
+    fPeerCacheDoneCount = 0;
+    if (fUmiAckTimer) {
+        fUmiAckTimer->cancelTimeout();
+        if (fUmiAckTimer->getWorkLoop())
+            fUmiAckTimer->getWorkLoop()->removeEventSource(fUmiAckTimer);
+        OSSafeReleaseNULL(fUmiAckTimer);
+    }
+    fUmiAckCount = 0;
+    if (!fAWTimer)
+        return;
+    fAWTimer->cancelTimeout();
+    if (fAWTimer->getWorkLoop())
+        fAWTimer->getWorkLoop()->removeEventSource(fAWTimer);
+    OSSafeReleaseNULL(fAWTimer);
+}
+
+void AirportItlwmAWDLInterface::
+scheduleNextAW(uint64_t nowUs)
+{
+    if (!fAWRunning || !fAWTimer)
+        return;
+    int64_t slot = (int64_t)slotUs();
+    int64_t since = (int64_t)nowUs - fRefUs + kTimerEarlyUs;
+    int64_t k = since >= 0 ? since / slot + 1 : -((-since) / slot);
+    int64_t when = fRefUs + k * slot;
+    uint64_t abs;
+    nanoseconds_to_absolutetime((uint64_t)when * 1000, &abs);
+    fAWTimer->cancelTimeout();
+    fAWTimer->wakeAtTime(abs);
+}
+
+void AirportItlwmAWDLInterface::
+awTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    AirportItlwmAWDLInterface *that = OSDynamicCast(AirportItlwmAWDLInterface, owner);
+    if (!that || !that->fAWRunning)
+        return;
+    if (that->fMasterResyncPending) {
+        that->fMasterResyncPending = false;
+        that->resyncMasterClock(hostUs());
+    } else {
+        that->postAWEvents();
+    }
+    const uint64_t now = hostUs();
+    if (that->fAWRunning && that->fMasterResyncPending)
+        that->fAWTimer->setTimeoutUS(1);
+    else
+        that->scheduleNextAW(now);
+    if (that->fNativePeerCache)
+        that->requestNativePeerCache(now);
+}
+
+// IO80211SkywalkInterface::getPeerManager is exported and non-virtual; the peer manager is the object whose vtable is
+// IO80211AWDLPeerManager's (address point = symbol + two words). Anything else is not touched.
+extern "C" void *itlSkywalkGetPeerManager(void *interface) __asm__("__ZN23IO80211SkywalkInterface14getPeerManagerEv");
+extern "C" const uint8_t itlMonitorAWDLDataMode[] __asm__("__ZN22IO80211AWDLPeerManager19monitorAWDLDataModeEv");
+extern const uintptr_t itlAWDLPeerManagerVtable[] __asm__("__ZTV22IO80211AWDLPeerManager");
+#ifdef ITL_MACOS27
+extern "C" const uint8_t itlUnicastInputCount[] __asm__("__ZN18IO80211PeerManager27getUnicastPacketsInputCountEv");
+extern "C" const uint8_t itlUnicastOutputCount[] __asm__("__ZN18IO80211PeerManager28getUnicastPacketsOutputCountEv");
+#endif
+
+/*
+ * Add unicast AWDL data delivered to awdl0 and successfully completed by
+ * firmware to the two counters macOS's peer manager keeps. Its
+ * monitorAWDLDataMode reads them every availability window. Group traffic and
+ * queued frames do not represent the peer data path.
+ * The counters' offsets are taken from the code of the running macOS, once; if they cannot be found, or the peer
+ * manager is not the one expected, nothing is written and AWDLPeerCounts says why.
+ */
+void AirportItlwmAWDLInterface::
+syncPeerManagerCounts()
+{
+    const ieee80211com *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    if (!ic)
+        return;
+    /*
+     * IO80211's monitor counts unicast data that crossed the AWDL data
+     * plane. Local group traffic and packets merely waiting in awdl0's
+     * Skywalk ring are not evidence of a peer data path.
+     */
+    const uint64_t rx = ic->ic_awdl_rx_uc_data;
+    const uint64_t tx = ic->ic_awdl_tx_uc_data;
+    fDataRxUnicast = rx;
+    fDataTxUnicast = tx;
+    if (fPmState == 2)
+        return;
+    if (rx == fPmRxSent && tx == fPmTxSent)
+        return;
+    auto off = [this](const char *why) {
+        fPmState = 2;
+        setProperty("AWDLPeerCounts", why);
+    };
+    if (!fPmState) {
+        uint32_t rxOff = 0, txOff = 0;
+        bool ok = ItlAWDL::peerCountOffsets(itlMonitorAWDLDataMode, 0x200, &rxOff, &txOff);
+#ifdef ITL_MACOS27
+        if (!ok) {
+            // 27 asks IO80211PeerManager::getUnicastPackets{Input,Output}Count: "mov eax, [rcx+disp32]" at the end.
+            ok = ItlAWDL::getterCountOffset(itlUnicastInputCount, 0x60, &rxOff) &&
+                ItlAWDL::getterCountOffset(itlUnicastOutputCount, 0x60, &txOff);
+        }
+#endif
+        if (!ok)
+            return off("off: counter offsets not found in this macOS build");
+        fPmRxOff = rxOff;
+        fPmTxOff = txOff;
+        fPmState = 1;
+    }
+    auto *pm = static_cast<uint8_t *>(itlSkywalkGetPeerManager(static_cast<IO80211SkywalkInterface *>(this)));
+    if (!pm || reinterpret_cast<uintptr_t>(pm) < 0xffffff8000000000ULL)
+        return;                         // not there yet; try again at the next window
+    if (*reinterpret_cast<const uintptr_t *>(pm) != reinterpret_cast<uintptr_t>(itlAWDLPeerManagerVtable + 2))
+        return off("off: getPeerManager() is not an IO80211AWDLPeerManager");
+    uint8_t *state = *reinterpret_cast<uint8_t **>(pm + 0x18);
+    if (reinterpret_cast<uintptr_t>(state) < 0xffffff8000000000ULL)
+        return;
+    const uint32_t rxDelta = static_cast<uint32_t>(rx) - static_cast<uint32_t>(fPmRxSent);
+    const uint32_t txDelta = static_cast<uint32_t>(tx) - static_cast<uint32_t>(fPmTxSent);
+    if (rxDelta)
+        __atomic_fetch_add(reinterpret_cast<uint32_t *>(state + fPmRxOff), rxDelta, __ATOMIC_RELAXED);
+    if (txDelta)
+        __atomic_fetch_add(reinterpret_cast<uint32_t *>(state + fPmTxOff), txDelta, __ATOMIC_RELAXED);
+    fPmRxSent = rx;
+    fPmTxSent = tx;
+    fPmRxAdded += rxDelta;
+    fPmTxAdded += txDelta;
+    if (!(fPmFlushes++ & 31)) {
+        char text[96];
+        snprintf(text, sizeof(text), "on-unicast rx@0x%x tx@0x%x added rx=%llu tx=%llu",
+            fPmRxOff, fPmTxOff,
+            (unsigned long long)fPmRxAdded, (unsigned long long)fPmTxAdded);
+        setProperty("AWDLPeerCounts", text);
+    }
+}
+
+void AirportItlwmAWDLInterface::
+postAWEvents()
+{
+    syncPeerManagerCounts();
+    uint64_t now = hostUs();
+    if (fListenAlignedActive &&
+        (!fListenAlignedAtUs || now > fListenAlignedAtUs + kListenAlignedGraceUs)) {
+        const uint64_t lateUs = fListenAlignedAtUs && now > fListenAlignedAtUs ?
+            now - fListenAlignedAtUs : 0;
+        fListenAlignedActive = false;
+        fListenAlignedAtUs = 0;
+        if (fListenTimer)
+            fListenTimer->cancelTimeout();
+        fListenRecovered++;
+        publishListenState();
+        AWDL_LOG("listen timer recovered %llu us late", lateUs);
+    }
+    if (fAwaitingMasterSync)
+        return;
+    uint16_t pm = presenceMode();
+    const ItlAWDL::TimelineClock clock{ fRefUs, fRefSeq, pm, (uint32_t)slotUs() };
+    int64_t start;
+    uint16_t seq;
+    if (!ItlAWDL::timelineNow(clock, now + kTimerEarlyUs, &start, &seq))
+        return;
+    // A re-sync can map this boundary to the slot we already reported.
+    if (fLastValid && seq == fLastSeq)
+        return;
+
+    // The peer manager expects end then start (it clears its "in AW" and
+    // back-to-back flags on the end event).
+    if (fInAW) {
+        AWDLAWEndEvent end = {};
+        end.endUsBE = OSSwapHostToBigInt32((uint32_t)start);
+        postMessage(kAWDLMsgAWEnd, &end, sizeof(end), true);
+        fInAW = false;
+    }
+
+    // Channel 0 in the sequence is an idle slot. The firmware sends no AW start
+    // there: sanityCheckAWStart counts the skipped slots and only complains
+    // about skipped slots that have a channel.
+    const ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (ic->ic_awdl_home_chan && ic->ic_awdl_listener_chan != ic->ic_awdl_home_chan) {
+        if (!fListenAlignedActive && awListenAllowed())
+            scheduleAlignedListen(now);
+        return;
+    }
+    if (!fChanSeqValid) {
+        maybeListen(6, seq);
+        return;
+    }
+    const auto *channels = reinterpret_cast<const apple80211_channel *>(fChanSeq + kChanSeqEntries);
+    const auto &slotChannel = channels[channelSequenceIndex(seq)];
+    if (!slotChannel.channel) {
+        fLastValid = true;
+        fLastSeq = seq;
+        return;
+    }
+
+    AWDLAWStartEvent ev = {};
+    ev.seq = seq;
+    ev.role = isSyncMaster() ? 1 : 2;
+    static const ether_addr zero = {};
+    const ether_addr &master = isSyncMaster() ? fMac :
+        (!IEEE80211_ADDR_EQ(&fSyncParent, &zero) ? fSyncParent : fSyncMaster);
+    const ether_addr &topMaster = isSyncMaster() ? fMac : fSyncMaster;
+    memcpy(ev.master, &master, sizeof(ev.master));
+    memcpy(ev.topMaster, &topMaster, sizeof(ev.topMaster));
+    ev.startUsBE = OSSwapHostToBigInt32((uint32_t)start);
+    // sanityCheckAWStart compares this event with the programmed schedule.
+    // The firmware listener's channel is selected separately for radio work.
+    ev.chan = slotChannel;
+    postMessage(kAWDLMsgAWStart, &ev, sizeof(ev), true);
+    maybeListen(ownChannelAt(seq), seq);
+
+    fInAW = true;
+    fLastValid = true;
+    fLastSeq = seq;
+    fLastStartUs = start;
+    fAWStarts++;
+    if (fAWStarts <= 4 || (fAWStarts & 0x3f) == 0)
+        publishSyncState();
+}
+
+// Follow the master's timeline from its Synchronization Parameters TLV, as
+// OWL does (seemoo-lab/owl src/sync.c, rx.c): the next extended AW (presence
+// mode AWs) starts tx_down_counter TU after the frame, and its sequence number
+// is next_aw_seq rounded down to the presence mode, plus one presence mode
+// (same arithmetic as IO80211AWDLPeer::calculatePeerTimeDiff).
+void AirportItlwmAWDLInterface::
+syncFromFrame(const uint8_t *af, size_t len, const uint8_t *src, uint64_t rxUs)
+{
+    static const ether_addr zero = {};
+    const ether_addr &syncAddress = !IEEE80211_ADDR_EQ(&fSyncParent, &zero) ?
+        fSyncParent : fSyncMaster;
+    if (!fAWRunning || isSyncMaster() ||
+        memcmp(src, &syncAddress, sizeof(syncAddress)))
+        return;
+    size_t off = kAWDLFixedHeaderLen;
+    while (off + 3 <= len) {
+        uint8_t type = af[off];
+        uint16_t tlen = af[off + 1] | (af[off + 2] << 8);
+        const uint8_t *v = af + off + 3;
+        if (off + 3 + tlen > len)
+            return;
+        if (type == kAWDLSyncParamsTLV) {
+            if (tlen < 31)
+                return;
+            uint16_t down = v[1] | (v[2] << 8);
+            uint16_t period = v[5] | (v[6] << 8);
+            uint16_t tlvPm = v[27];
+            uint16_t nextSeq = v[29] | (v[30] << 8);
+            const uint16_t configuredPm = presenceMode();
+            uint16_t pm = tlvPm && tlvPm <= 16 ? tlvPm : configuredPm;
+            if (period < 4 || period > 64)
+                period = fSyncParams.availability_window_period;
+            if (period < 4 || period > 64)
+                period = 16;
+            if (tlvPm && tlvPm != configuredPm &&
+                (!fMasterPresenceMode || fMasterPresenceMode != tlvPm))
+                setProperty("AWDLMasterPresenceMode", tlvPm, 32);
+            // Fixed header bytes 8..11 / 12..15 are phy_tx / target_tx (us,
+            // little-endian). Their difference may be the delay between building
+            // the frame (tx_down_counter) and sending it [inferred]; recorded
+            // for now, not applied.
+            uint32_t phyTx = af[8] | (af[9] << 8) | (af[10] << 16) | ((uint32_t)af[11] << 24);
+            uint32_t targetTx = af[12] | (af[13] << 8) | (af[14] << 16) | ((uint32_t)af[15] << 24);
+            int64_t txDelay = (int32_t)(phyTx - targetTx);
+            if (txDelay < 0 || txDelay > 100000)
+                txDelay = 0;
+            int64_t boundary = (int64_t)rxUs + (int64_t)down * 1024;
+            uint16_t seq = (uint16_t)(nextSeq / pm * pm + pm);
+
+            // Error of our timeline at that boundary.
+            const uint32_t slot = uint32_t(period) * pm * 1024;
+            int64_t d = boundary - fRefUs;
+            int64_t k = d >= 0 ? (d + slot / 2) / slot : -((-d + slot / 2) / slot);
+            int64_t err = d - k * slot;
+            int16_t seqErr = (int16_t)(seq - (uint16_t)(fRefSeq + k * pm));
+            fLastSyncErrUs = err;
+            setProperty("AWDLSyncTxDelayUs", (uint64_t)txDelay, 32);
+
+            // The peer manager tolerates +/-10 ms between AW starts. Ignore a
+            // single large outlier (rx latency spike); re-anchor only when the
+            // error persists, the sequence differs or we are not locked yet.
+            const int64_t kOutlierUs = 6000;
+            bool large = err > kOutlierUs || err < -kOutlierUs;
+            if (fSyncUpdates && !seqErr && large && ++fSyncOutliers < 3) {
+                setProperty("AWDLSyncOutliers", fSyncOutliersTotal + 1, 64);
+                fSyncOutliersTotal++;
+                return;
+            }
+            fSyncOutliers = 0;
+
+            fRefUs = boundary;
+            fRefSeq = seq;
+            fMasterPresenceMode = pm;
+            fMasterSlotUs = slot;
+            fAwaitingMasterSync = false;
+            fSyncUpdates++;
+            if (fSyncUpdates <= 4 || (fSyncUpdates & 0x3f) == 0 || seqErr) {
+                setProperty("AWDLSyncSeqErr", (uint64_t)(int64_t)seqErr, 32);
+                publishSyncState();
+            }
+            scheduleNextAW(hostUs());
+            return;
+        }
+        off += 3 + tlen;
+    }
+}
+
+/*
+ * programChipWithNewMaster changes the selected parent. Its next AW must use
+ * that parent's clock immediately, not after the next synchronization frame:
+ * the old clock and the elected one can differ by tens of thousands of AW
+ * sequence numbers, which IO80211 treats as a fatal Data-mode resync.
+ * Anchor from the newest TLV 4 already received from the parent, or from the
+ * elected root when this is a direct one-hop election.
+ */
+void AirportItlwmAWDLInterface::
+resyncMasterClock(uint64_t nowUs)
+{
+    static const ether_addr zero = {};
+    const auto resetWindow = [this]() {
+        fTxPending = 0;
+        fTxSlotUs = fTxEndUs = fTxDataUs = fTxPollUs = fPeerPauseUs = 0;
+        if (fTxTimer)
+            fTxTimer->cancelTimeout();
+    };
+    if (isSyncMaster()) {
+        fMasterPresenceMode = 0;
+        fMasterSlotUs = 0;
+        fAwaitingMasterSync = false;
+        const uint16_t pm = presenceMode();
+        if (fInAW) {
+            AWDLAWEndEvent end = {};
+            end.endUsBE = OSSwapHostToBigInt32((uint32_t)nowUs);
+            postMessage(kAWDLMsgAWEnd, &end, sizeof(end), true);
+            fInAW = false;
+        }
+        fRefUs = nowUs;
+        fRefSeq = (uint16_t)(((nowUs / 1000) & 0x3fff) / pm * pm + pm);
+        fLastValid = false;
+        resetWindow();
+        postAWEvents();
+        scheduleNextAW(nowUs);
+        scheduleAlignedListen(nowUs);
+        return;
+    }
+
+    const PeerSchedule *clockPeer = nullptr;
+    const auto findClock = [&](const ether_addr &address) -> const PeerSchedule * {
+        if (IEEE80211_ADDR_EQ(&address, &zero))
+            return nullptr;
+        for (const auto &peer : fPeers) {
+            if (!IEEE80211_ADDR_EQ(&peer.mac, &address) || !peer.seenUs ||
+                peer.seenUs > nowUs || nowUs - peer.seenUs > kPeerStaleUs ||
+                !peer.pm || !peer.slotUs)
+                continue;
+            return &peer;
+        }
+        return nullptr;
+    };
+    if (!IEEE80211_ADDR_EQ(&fSyncParent, &fSyncMaster))
+        clockPeer = findClock(fSyncParent);
+    if (!clockPeer)
+        clockPeer = findClock(fSyncMaster);
+
+    if (!clockPeer) {
+        resetWindow();
+        if (fInAW) {
+            AWDLAWEndEvent end = {};
+            end.endUsBE = OSSwapHostToBigInt32((uint32_t)nowUs);
+            postMessage(kAWDLMsgAWEnd, &end, sizeof(end), true);
+            fInAW = false;
+        }
+        fAwaitingMasterSync = true;
+        setProperty("AWDLMasterClock", "waiting for the elected parent");
+        return;
+    }
+
+    const ItlAWDL::TimelineClock peerClock{
+        clockPeer->refUs, clockPeer->refSeq, clockPeer->pm, clockPeer->slotUs
+    };
+    int64_t refUs;
+    uint16_t refSeq;
+    if (!ItlAWDL::timelineNow(peerClock, nowUs, &refUs, &refSeq))
+        return;
+
+    if (fInAW) {
+        AWDLAWEndEvent end = {};
+        end.endUsBE = OSSwapHostToBigInt32((uint32_t)refUs);
+        postMessage(kAWDLMsgAWEnd, &end, sizeof(end), true);
+        fInAW = false;
+    }
+    fRefUs = refUs;
+    fRefSeq = refSeq;
+    fMasterPresenceMode = clockPeer->pm;
+    fMasterSlotUs = clockPeer->slotUs;
+    fAwaitingMasterSync = false;
+    fLastValid = false;
+    ++fSyncUpdates;
+    resetWindow();
+    char state[144];
+    snprintf(state, sizeof(state), "peer=%s seq=%u slot_us=%u parent_seq=%u",
+        ether_sprintf(clockPeer->mac.octet), refSeq, clockPeer->slotUs, clockPeer->refSeq);
+    setProperty("AWDLMasterClock", state);
+    /*
+     * Publish the current master slot now. Waiting for the next boundary
+     * would skip one sequence value during the master switch, which IO80211's
+     * sanityCheckAWStart reports as a Data-mode resync.
+     */
+    postAWEvents();
+    scheduleNextAW(nowUs);
+    scheduleAlignedListen(nowUs);
+}
+
+// 2b: the station stays on the AP channel. When that is not the channel of
+// this AW slot, ask the firmware for a short off-channel visit (iwx listen
+// scan) so AWDL frames sent in the AW can be heard. Only every
+// kListenEveryNthSlot-th such slot, to keep the station link usable.
+// Defaults; both can be changed at run time (setProperties). A new listen is
+// refused while one is pending or running, which bounds the duty cycle.
+enum : unsigned {
+    kListenDwellTU = 160,
+    kListenEveryNthSlot = 1,
+    kListenDwellMinTU = 16,
+    kListenDwellMaxTU = 1000,
+};
+IOReturn AirportItlwmAWDLInterface::
+setProperties(OSObject *properties)
+{
+    OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+    // Only while the experimental listen is on, so a stock -itlawdl boot
+    // exposes no new writable state.
+    if (!d || !awListenAllowed())
+        return IO80211AWDLProtocol::setProperties(properties);
+    bool handled = false;
+    if (OSNumber *n = OSDynamicCast(OSNumber, d->getObject("AWDLListenDwellTU"))) {
+        uint32_t v = n->unsigned32BitValue();
+        if (v < kListenDwellMinTU || v > kListenDwellMaxTU)
+            return kIOReturnBadArgument;
+        fListenDwellTU = v;
+        handled = true;
+    }
+    if (OSNumber *n = OSDynamicCast(OSNumber, d->getObject("AWDLListenEveryNth"))) {
+        uint32_t v = n->unsigned32BitValue();
+        if (v < 1 || v > 64)
+            return kIOReturnBadArgument;
+        fListenEveryNth = v;
+        handled = true;
+    }
+    if (OSNumber *n = OSDynamicCast(OSNumber, d->getObject("AWDLListenAlign"))) {
+        // Called on a user thread; the timers and peer state belong to the work loop.
+        uintptr_t align = n->unsigned32BitValue() != 0;
+        handled = true;
+        if (_fCommandGate)
+            _fCommandGate->runAction([](OSObject *, void *self, void *value, void *, void *) -> IOReturn {
+                auto that = static_cast<AirportItlwmAWDLInterface *>(self);
+                that->fListenAlign = (uint32_t)(uintptr_t)value;
+                if (!that->fListenAlign) {
+                    that->fListenAlignedActive = false;
+                    that->fListenAlignedAtUs = 0;
+                    if (that->fListenTimer)
+                        that->fListenTimer->cancelTimeout();
+                } else if (!that->fListenAlignedActive) {
+                    that->scheduleAlignedListen(hostUs());
+                }
+                return kIOReturnSuccess;
+            }, this, (void *)align);
+    }
+    if (!handled)
+        return IO80211AWDLProtocol::setProperties(properties);
+    setProperty("AWDLListenDwellTU", fListenDwellTU, 32);
+    setProperty("AWDLListenEveryNth", fListenEveryNth, 32);
+    setProperty("AWDLListenAlign", fListenAlign, 32);
+    // Counters are published in batches; this gives callers an exact snapshot.
+    publishListenState();
+    AWDL_LOG("listen dwell %u TU every %u align %u", fListenDwellTU, fListenEveryNth, fListenAlign);
+    return kIOReturnSuccess;
+}
+
+void AirportItlwmAWDLInterface::
+publishListenState()
+{
+    {
+        // "mac frames maxGapMs over6s ageMs" for each transmitter heard recently.
+        char g[512];
+        size_t o = 0;
+        uint64_t now = hostUs();
+        for (unsigned i = 0; i < kRxGapSlots && o < sizeof(g) - 64; i++) {
+            const RxGap &e = fRxGap[i];
+            if (!e.lastUs || now - e.lastUs > 120000000)
+                continue;
+            o += snprintf(g + o, sizeof(g) - o, "%02x%02x %u %llu %u %llu; ", e.mac[4], e.mac[5], e.count,
+                          e.maxGapUs / 1000, e.over6s, (now - e.lastUs) / 1000);
+        }
+        g[o] = 0;
+        setProperty("AWDLRxGap", g);
+    }
+
+    setProperty("AWDLRxChan6", fRxAFChan6, 64);
+    setProperty("AWDLRxChan44", fRxAFChan44, 64);
+    setProperty("AWDLRxChan149", fRxAFChan149, 64);
+    setProperty("AWDLRxChanOther", fRxAFChanOther, 64);
+    setProperty("AWDLListenStarted", fListenStarted, 64);
+    setProperty("AWDLListenBusy", fListenBusy, 64);
+    setProperty("AWDLListenAligned", fListenAligned, 64);
+    setProperty("AWDLListenNoSlot", fListenNoSlot, 64);
+    setProperty("AWDLListenHandover", fListenHandover, 64);
+    setProperty("AWDLListenHunt", fListenHunt, 64);
+    setProperty("AWDLListenAlignedActive", fListenAlignedActive);
+    setProperty("AWDLListenRecovered", fListenRecovered, 64);
+    setProperty("AWDLPeerUpdates", fPeerUpdates, 64);
+    setProperty("AWDLPeerPredHit", fPeerPredHit, 64);
+    setProperty("AWDLPeerPredMiss", fPeerPredMiss, 64);
+    setProperty("AWDLPeerErrUs", (uint64_t)(fPeerLastErrUs < 0 ? -fPeerLastErrUs : fPeerLastErrUs), 32);
+    if (fPeers[fListenPeer].hasChannels) {
+        char seq[16 * 4 + 1] = {};
+        for (unsigned i = 0, n = 0; i < 16; i++)
+            n += snprintf(seq + n, sizeof(seq) - n, " %u", fPeers[fListenPeer].channels[i]);
+        setProperty("AWDLPeerChanSeq", seq);
+    }
+    ieee80211com *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    if (!ic)
+        return;
+    setProperty("AWDLListenDone", ic->ic_awdl_listen_done, 32);
+    setProperty("AWDLPeerPauses", ic->ic_awdl_peer_pauses, 32);
+    setProperty("AWDLListenRxAll", ic->ic_awdl_listen_rx_all, 32);
+    setProperty("AWDLListenRxBeacon", ic->ic_awdl_listen_rx_beacon, 32);
+    setProperty("AWDLListenRxAction", ic->ic_awdl_listen_rx_action, 32);
+    {
+        // Frame control byte (type/subtype) : count, for every kind of frame heard on the listen channel.
+        char fc[64 * 12 + 1];
+        size_t o = 0;
+        for (unsigned i = 0; i < 64 && o + 12 < sizeof(fc); i++)
+            if (ic->ic_awdl_rx_fc[i])
+                o += snprintf(fc + o, sizeof(fc) - o, "%02x:%u ", ((i >> 4) << 2) | ((i & 15) << 4), ic->ic_awdl_rx_fc[i]);
+        fc[o] = 0;
+        setProperty("AWDLRxFc", fc);
+        static const char *const names[3] = { "AWDLRxLastAction", "AWDLRxLastProbeReq", "AWDLRxLastOther" };
+        for (unsigned k = 0; k < 3; k++) {
+            char hex[32 * 2 + 1];
+            for (unsigned i = 0; i < ic->ic_awdl_rx_last_len[k]; i++)
+                snprintf(hex + i * 2, 3, "%02x", ic->ic_awdl_rx_last_hdr[k][i]);
+            hex[ic->ic_awdl_rx_last_len[k] * 2] = 0;
+            setProperty(names[k], hex);
+        }
+    }
+    setProperty("AWDLRocSent", ic->ic_awdl_roc_sent, 32);
+    setProperty("AWDLRocRespErr", ic->ic_awdl_roc_resp_err, 32);
+    setProperty("AWDLRocStarted", ic->ic_awdl_roc_started, 32);
+    setProperty("AWDLRocEnded", ic->ic_awdl_roc_ended, 32);
+    setProperty("AWDLRocNotScheduled", ic->ic_awdl_roc_not_sched, 32);
+    setProperty("AWDLRocStartFail", ic->ic_awdl_roc_start_fail, 32);
+    setProperty("AWDLRocEndFail", ic->ic_awdl_roc_end_fail, 32);
+    setProperty("AWDLRocEndFailShort", ic->ic_awdl_roc_end_fail_short, 32);
+    setProperty("AWDLRocEndFailLastUs", ic->ic_awdl_roc_end_fail_last_us, 32);
+    setProperty("AWDLRocChanChanges", ic->ic_awdl_roc_chan_changes, 32);
+    setProperty("AWDLRocBandChanges", ic->ic_awdl_roc_band_changes, 32);
+    char per[96];
+    snprintf(per, sizeof(per), "6:%llu/%llu 44:%llu/%llu 149:%llu/%llu 161:%llu/%llu",
+             fListenOnChan[0], fRxAFChan6, fListenOnChan[1], fRxAFChan44,
+             fListenOnChan[2], fRxAFChan149, fListenOnChan[3], fRxAFChan161);
+    setProperty("AWDLListenByChan", per);
+    if (awTxAllowed())
+        publishTxState();
+    if (awDataAllowed())
+        publishDataState();
+    setProperty("AWDLRocStaErr", ic->ic_awdl_roc_sta_err, 32);
+    setProperty("AWDLRocStaStage", ic->ic_awdl_roc_sta_stage, 32);
+    setProperty("AWDLRocStaCode", ic->ic_awdl_roc_sta_code, 32);
+    setProperty("AWDLRocQueue", ic->ic_awdl_roc_qid, 32);
+    setProperty("AWDLRocLastUs", ic->ic_awdl_roc_last_us, 32);
+    setProperty("AWDLRocMinUs", ic->ic_awdl_roc_min_us, 32);
+    setProperty("AWDLRocMaxUs", ic->ic_awdl_roc_max_us, 32);
+    setProperty("AWDLRocDelayUs", ic->ic_awdl_roc_delay_us, 32);
+    setProperty("AWDLRocRxTarget", ic->ic_awdl_roc_rx_target, 32);
+    setProperty("AWDLRocRxHome", ic->ic_awdl_roc_rx_home, 32);
+    setProperty("AWDLRocRxOther", ic->ic_awdl_roc_rx_other, 32);
+    setProperty("AWDLRocRxLastChannel", ic->ic_awdl_roc_rx_last_chan, 32);
+    setProperty("AWDLFwGroupSyncROC", ic->ic_awdl_fw_group_sync[1], 32);
+    setProperty("AWDLFwGroupDataROC", ic->ic_awdl_fw_group_data[1], 32);
+    setProperty("AWDLFwGroupSyncOutsideROC", ic->ic_awdl_fw_group_sync[0], 32);
+    setProperty("AWDLFwGroupDataOutsideROC", ic->ic_awdl_fw_group_data[0], 32);
+    setProperty("AWDLRxGroupSync", fRxGroupSync, 32);
+}
+
+static bool
+awCanListenOnHome(const ieee80211com *ic, unsigned home)
+{
+    return ic->ic_awdl_listen_home || (home &&
+        (ic->ic_awdl_listener_chan == home || ic->ic_awdl_listener_rx_chan == home));
+}
+
+void AirportItlwmAWDLInterface::
+maybeListen(uint32_t slotChannel, uint16_t seq)
+{
+    if (!awListenAllowed() || !fController || !slotChannel)
+        return;
+    ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (!ic || !ic->ic_awdl_listen)
+        return;
+    const bool associated = ic->ic_state == IEEE80211_S_RUN && ic->ic_bss &&
+        ic->ic_bss->ni_chan && ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC;
+    if (!associated && !ic->ic_awdl_standalone_roc)
+        return;
+    unsigned home = associated ? ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : 0;
+    if (unsigned forced = awListenChannelOverride())
+        slotChannel = forced;
+    if (associated && ic->ic_awdl_home_chan) {
+        if (home != ic->ic_awdl_home_chan)
+            return;
+        slotChannel = home;
+    } else if (home == slotChannel && !awCanListenOnHome(ic, home)) {
+        fListenSkippedHome++;
+        return;
+    }
+    // The peer's timeline is known: the listen timer picks the moments instead.
+    if (fListenAlignedActive)
+        return;
+    if (awDataAllowed() && scheduleOwnListen(hostUs()))
+        return;
+    if (++fListenSlot % fListenEveryNth)
+        return;
+    startListen(slotChannel, fListenDwellTU, home, false);
+}
+
+int AirportItlwmAWDLInterface::
+startListen(unsigned chan, uint32_t dwellTU, unsigned home, bool aligned)
+{
+    ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (!ic || !ic->ic_awdl_listen)
+        return ENOTSUP;
+    int err = ic->ic_awdl_listen(ic, (uint8_t)chan, (uint16_t)dwellTU);
+    if (err) {
+        fListenBusy++;
+    } else {
+        fListenStarted++;
+        if (aligned)
+            fListenAligned++;
+        int idx = chan == 6 ? 0 : chan == 44 ? 1 : chan == 149 ? 2 : chan == 161 ? 3 : -1;
+        if (idx >= 0)
+            fListenOnChan[idx]++;
+    }
+    if (((fListenStarted + fListenBusy) & 0x1f) == 1) {
+        publishListenState();
+        setProperty("AWDLListenHomeChannel", home, 32);
+        setProperty("AWDLListenChannel", chan, 32);
+        setProperty("AWDLListenLastErr", err, 32);
+    }
+    return err;
+}
+
+// A listen goes out this long before the slot: the firmware took about 4.4 ms
+// from the command to its START notification.
+static const int64_t kListenLeadUs = 6000;
+static const int64_t kProtectedListenLeadUs = 12000;
+// Hunt: each social channel for this long, dwell and pause between listens. The pause keeps
+// the station link alive (a beacon every 100 TU still gets through). The first kHuntWindowUs of
+// each AWDL session (counted from its first listen) hunt at full pace, then at kHuntLateGapUs.
+static const uint64_t kHuntWindowUs = 600000000;
+static const uint64_t kHuntStepUs = 3000000;
+static const uint32_t kHuntDwellTU = 100;
+static const int64_t kHuntGapUs = 60000;
+static const uint64_t kCoexHuntGapUs = 1000000;
+// After the window, a slower hunt goes on (about 6 % of the airtime) while no peer has been heard: with the window
+// over and the schedule unknown, the Mac used to stop listening altogether and an iPhone could not find it again
+// until Wi-Fi was restarted (tester report, 2026-11-20).
+static const int64_t kHuntLateGapUs = 1500000;
+static const uint64_t kPeerReplaceUs = 10000000;
+// Data goes out when the peer is on the channel and there is time to finish, not at the first instant a prediction
+// says so: a frame from the peer in the last 4 TU shows it is here, 12 TU must remain before it (or our dwell)
+// leaves, and a predicted slot start is trusted only after 3 TU.
+static const uint64_t kPeerHeardUs = 4 * 1024;
+static const uint64_t kDataMarginUs = 12 * 1024;
+static const uint64_t kPeerLeadUs = 3 * 1024;
+
+static int64_t floorDiv(int64_t a, int64_t b)
+{
+    return ItlAWDL::slotFloor(a, b);
+}
+
+// Channel sequence as in a TLV 18 value (seemoo-lab/owl rx.c): count - 1,
+// encoding, duplicate count, step count, fill channel (2), then the entries.
+bool AirportItlwmAWDLInterface::
+parsePeerChanSeq(PeerSchedule &peer, const uint8_t *v, size_t len, ieee80211com *ic,
+    uint8_t observedPrimary)
+{
+    if (len < 6 || v[0] + 1 != 16)
+        return false;
+    const size_t size = v[1] == 0 ? 1 : (v[1] == 1 || v[1] == 3) ? 2 : 0;
+    if (!size || len < 6 + 16 * size)
+        return false;
+    const size_t at = v[1] == 1 ? 1 : 0;
+    const bool observedSix = ic && observedPrimary &&
+        IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[observedPrimary]);
+    const unsigned primary = observedSix ?
+        ieee80211_chan2number(ic, &ic->ic_channels[observedPrimary]) : 0;
+    for (unsigned i = 0; i < 16; i++) {
+        const uint8_t *entry = v + 6 + i * size;
+        const uint8_t chan = entry[at];
+        const uint8_t opClass = v[1] == 3 ? entry[1] : 0;
+        if (opClass == 131) {
+            peer.channels[i] = awdlChannelIndex(ic, chan, IEEE80211_CHAN_6GHZ);
+        } else if (opClass >= 132 && opClass <= 134) {
+            // Wide classes carry the block center; ROC still uses the observed primary at 20 MHz.
+            const unsigned span = 4U << (opClass - 131);
+            const unsigned firstCenter = span / 2 - 1;
+            const bool validCenter = chan >= firstCenter && chan + firstCenter - 1 <= 233 &&
+                (chan - firstCenter) % span == 0;
+            peer.channels[i] = validCenter && primary &&
+                chan == ((primary - 1) / span) * span + firstCenter ?
+                awdlChannelIndex(ic, primary, IEEE80211_CHAN_6GHZ) : 0;
+        } else {
+            peer.channels[i] = opClass >= 135 && opClass <= 137 ? 0 : awdlChannelIndex(ic, chan, 0);
+        }
+    }
+    peer.hasChannels = true;
+    return true;
+}
+
+bool AirportItlwmAWDLInterface::
+peerScheduleFresh(const PeerSchedule &peer, uint64_t us)
+{
+    return peer.seenUs && peer.hasChannels && us >= peer.seenUs && us - peer.seenUs <= kPeerStaleUs;
+}
+
+unsigned AirportItlwmAWDLInterface::
+peerChannelAt(const PeerSchedule &peer, uint64_t us)
+{
+    if (!peer.hasChannels || !peer.slotUs || !peer.pm)
+        return 0;
+    const int64_t k = floorDiv((int64_t)us - peer.refUs, peer.slotUs);
+    const uint16_t seq = (uint16_t)(peer.refSeq + k * peer.pm);
+    return peer.channels[(seq / peer.pm) % 16];
+}
+
+AirportItlwmAWDLInterface::PeerSchedule &AirportItlwmAWDLInterface::
+peerRecord(const uint8_t *address)
+{
+    auto *oldest = &fPeers[0];
+    for (auto &peer : fPeers) {
+        const uint64_t seen = MAX(peer.seenUs, peer.observedUs);
+        if (seen && IEEE80211_ADDR_EQ(&peer.mac, address))
+            return peer;
+        if (seen < MAX(oldest->seenUs, oldest->observedUs))
+            oldest = &peer;
+    }
+    return *oldest;
+}
+
+void AirportItlwmAWDLInterface::
+notePeerChannel(const uint8_t *address, uint8_t channel)
+{
+    if (!fAWRunning || IEEE80211_IS_MULTICAST(address))
+        return;
+    auto &peer = peerRecord(address);
+    if (!IEEE80211_ADDR_EQ(&peer.mac, address)) {
+        peer = {};
+        IEEE80211_ADDR_COPY(&peer.mac, address);
+    }
+    peer.observedChannel = channel;
+    peer.observedUs = hostUs();
+    if ((fDataPlane && fDataPlane->txCount()) || fLowLatencyDataQCount) {
+        fDataTxHeard++;
+        kickDataTx(peer.observedUs, nullptr);
+    }
+}
+
+uint8_t AirportItlwmAWDLInterface::
+observedPeerChannel(uint64_t now, const uint8_t *address) const
+{
+    const PeerSchedule *latest = nullptr;
+    for (const auto &peer : fPeers) {
+        if (!peer.observedUs || peer.observedUs > now || now - peer.observedUs > kPeerStaleUs)
+            continue;
+        if (address) {
+            if (IEEE80211_ADDR_EQ(&peer.mac, address))
+                return peer.observedChannel;
+        } else if (!latest || peer.observedUs > latest->observedUs) {
+            latest = &peer;
+        }
+    }
+    return latest ? latest->observedChannel : 0;
+}
+
+const AirportItlwmAWDLInterface::PeerSchedule *AirportItlwmAWDLInterface::
+findPeerSchedule(const uint8_t *address, uint64_t us) const
+{
+    for (const auto &peer : fPeers)
+        if (peerScheduleFresh(peer, us) && IEEE80211_ADDR_EQ(&peer.mac, address))
+            return &peer;
+    return nullptr;
+}
+
+uint64_t AirportItlwmAWDLInterface::
+dataTxTime(const uint8_t *address, uint8_t chan, uint64_t now, uint64_t end, bool shortFrame) const
+{
+    const uint64_t guardUs = 2 * 1024;
+    const bool group = IEEE80211_IS_MULTICAST(address);
+    const uint64_t marginUs = group || shortFrame ? guardUs : kDataMarginUs;
+    if (now >= end || end - now < marginUs)
+        return end;
+    if (!group) {
+        // A frame we just received on this channel is newer than the predicted peer boundary.
+        for (const auto &peer : fPeers) {
+            if (IEEE80211_ADDR_EQ(&peer.mac, address) && peer.observedChannel == chan &&
+                peer.observedUs && peer.observedUs <= now && now - peer.observedUs <= kPeerHeardUs)
+                return now;
+        }
+    }
+
+    if (group) {
+        for (const auto &record : fPeers)
+            if (record.observedChannel == chan && record.observedUs &&
+                record.observedUs <= now && now - record.observedUs <= kPeerHeardUs)
+                return now;
+        uint64_t common = end;
+        bool haveSchedule = false;
+        for (const auto &record : fPeers) {
+            if (!peerScheduleFresh(record, now))
+                continue;
+            haveSchedule = true;
+            if (!record.slotUs || !record.pm)
+                continue;
+            for (uint64_t at = now; at <= end - guardUs;) {
+                const int64_t slot = floorDiv(static_cast<int64_t>(at) - record.refUs, record.slotUs);
+                const uint64_t start = static_cast<uint64_t>(record.refUs + slot * record.slotUs);
+                const uint64_t candidate = MAX(at, start + kPeerLeadUs);
+                if (candidate <= end - guardUs && peerChannelAt(record, candidate) == chan &&
+                    peerChannelAt(record, candidate + guardUs) == chan) {
+                    common = MIN(common, candidate);
+                    break;
+                }
+                at = start + record.slotUs;
+            }
+        }
+        // Our advertised window alone does not put a known receiver on this channel.
+        if (haveSchedule)
+            return common;
+        if (!fChanSeqValid)
+            return end;
+        const int64_t ownSlot = static_cast<int64_t>(slotUs());
+        const uint16_t pm = presenceMode();
+        for (uint64_t at = now; at <= end - guardUs;) {
+            const int64_t slot = floorDiv(static_cast<int64_t>(at) - fRefUs, ownSlot);
+            const uint16_t seq = static_cast<uint16_t>(fRefSeq + slot * pm);
+            const int64_t lastSlot = floorDiv(static_cast<int64_t>(at + guardUs) - fRefUs, ownSlot);
+            if (ownChannelAt(seq) == chan &&
+                ownChannelAt(static_cast<uint16_t>(fRefSeq + lastSlot * pm)) == chan)
+                return at;
+            at = static_cast<uint64_t>(fRefUs + (slot + 1) * ownSlot);
+        }
+        return end;
+    }
+
+    const auto *peer = findPeerSchedule(address, now);
+    if (!peer) {
+        if (shortFrame)
+            return end;
+        // A Bonjour response can precede the first usable synchronization frame.
+        const uint8_t observed = observedPeerChannel(now, address);
+        return !observed || observed == chan ? now : end;
+    }
+
+    const int64_t slot = peer->slotUs;
+    const int64_t reference = peer->refUs;
+    const auto channelAt = [&](uint64_t us) { return peerChannelAt(*peer, us); };
+    const auto boundaryAfter = [&](uint64_t us) -> uint64_t {
+        const int64_t k = floorDiv(static_cast<int64_t>(us) - reference, slot);
+        return static_cast<uint64_t>(reference + (k + 1) * slot);
+    };
+    uint64_t candidate = now;
+    // Unicast to a peer whose schedule we follow: where the stretch on this channel ends and began.
+    const auto runEnd = [&](uint64_t from) -> uint64_t {
+        for (unsigned i = 0; i < 16 && from < end; i++) {
+            const uint64_t boundary = boundaryAfter(from);
+            if (channelAt(boundary) != chan)
+                return MIN(boundary, end);
+            from = boundary;
+        }
+        return end;
+    };
+    const auto runStart = [&](uint64_t from) -> uint64_t {
+        for (unsigned i = 0; i < 16; i++) {
+            const int64_t k = floorDiv(static_cast<int64_t>(from) - reference, slot);
+            const uint64_t start = static_cast<uint64_t>(reference + k * slot);
+            if (channelAt(start - 1) != chan)
+                return start;
+            from = start - 1;
+        }
+        return from;
+    };
+    for (unsigned i = 0; i <= 16 && candidate + marginUs <= end; i++) {
+        if (channelAt(candidate) == chan) {
+            const uint64_t at = MAX(candidate, runStart(candidate) + kPeerLeadUs);
+            if (at + marginUs <= runEnd(candidate))
+                return at;
+        }
+        candidate = boundaryAfter(candidate);
+    }
+    return end;
+}
+
+bool AirportItlwmAWDLInterface::
+baTxReady(const uint8_t *peer, uint8_t channel) const
+{
+    const uint64_t now = hostUs();
+    return fAWRunning && channel == fTxChan && now >= fTxSlotUs && now < fTxEndUs &&
+        dataTxTime(peer, channel, now, fTxEndUs, true) == now;
+}
+
+const AirportItlwmAWDLInterface::PeerSchedule *AirportItlwmAWDLInterface::
+preferredPeerSchedule(uint64_t now) const
+{
+    for (const auto &request : fPendingUnicastMI) {
+        if (request.expiresUs > now) {
+            if (const auto *peer = findPeerSchedule(request.peer, now))
+                return peer;
+            if (observedPeerChannel(now, request.peer))
+                return nullptr;
+        }
+    }
+    if (fTxPeerUs && now - fTxPeerUs <= kPeerReplaceUs) {
+        const auto *address = reinterpret_cast<const uint8_t *>(&fTxPeer);
+        if (const auto *peer = findPeerSchedule(address, now))
+            return peer;
+        if (observedPeerChannel(now, address))
+            return nullptr;
+    }
+    const auto &peer = fPeers[fListenPeer];
+    return peerScheduleFresh(peer, now) ? &peer : nullptr;
+}
+
+void AirportItlwmAWDLInterface::
+updatePeerChannels(ieee80211com *ic, uint64_t now) const
+{
+    const auto *peer = preferredPeerSchedule(now);
+    auto &slots = ic->ic_awdl_peer_channel_slots;
+    memset(slots, 0, sizeof(slots));
+    const auto count = [](auto &slots, uint8_t channel) {
+        if (channel == 149)
+            slots[0]++;
+        else if (channel == 44)
+            slots[1]++;
+        else if (channel == 6)
+            slots[2]++;
+    };
+    if (peer) {
+        for (const uint8_t channel : peer->channels)
+            count(slots, channel);
+    } else {
+        count(slots, observedPeerChannel(now));
+    }
+
+    auto &local = ic->ic_awdl_local_channel_slots;
+    memset(local, 0, sizeof(local));
+    if (!fChanSeqValid)
+        return;
+    const auto *channels = reinterpret_cast<const apple80211_channel *>(fChanSeq + kChanSeqEntries);
+    for (unsigned i = 0; i < fChanSeq[kChanSeqCount]; i++)
+        if (!(channels[i].flags & APPLE80211_C_FLAG_6GHZ))
+            count(local, channels[i].channel);
+}
+
+void AirportItlwmAWDLInterface::
+trackPeer(const uint8_t *af, size_t len, const uint8_t *src, uint64_t rxUs, unsigned rxChan)
+{
+    if (!fAWRunning || !awListenAllowed())
+        return;
+
+    auto &old = peerRecord(src);
+    const unsigned index = (unsigned)(&old - fPeers);
+    const bool samePeer = IEEE80211_ADDR_EQ(&old.mac, src);
+    const bool known = samePeer && old.seenUs;
+    auto *ic = fController->fHalService->get80211Controller();
+    PeerSchedule peer = samePeer ? old : PeerSchedule{};
+    const uint64_t now = hostUs();
+    const bool onSix = ic && rxChan && IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[rxChan]);
+    if (onSix) {
+        peer.observedChannel = (uint8_t)rxChan;
+        peer.observedUs = now;
+    }
+    const uint8_t observedPrimary = peer.observedUs && now - peer.observedUs <= kPeerStaleUs ?
+        peer.observedChannel : 0;
+    size_t off = kAWDLFixedHeaderLen;
+    bool sync = false;
+    while (off + 3 <= len) {
+        const uint8_t type = af[off];
+        const uint16_t tlen = af[off + 1] | (af[off + 2] << 8);
+        const uint8_t *v = af + off + 3;
+        if (off + 3 + tlen > len)
+            break;
+        if (type == kAWDLSyncParamsTLV && tlen >= 31) {
+            const uint16_t down = v[1] | (v[2] << 8);
+            const uint16_t period = v[5] | (v[6] << 8);
+            const uint16_t pm = v[27];
+            const uint16_t nextSeq = v[29] | (v[30] << 8);
+            if (period >= 4 && period <= 64 && pm >= 1 && pm <= 16) {
+                const int64_t boundary = (int64_t)rxUs + (int64_t)down * 1024;
+                const uint32_t slot = (uint32_t)period * pm * 1024;
+                if (known && index == fListenPeer && old.slotUs == slot) {
+                    const int64_t d = boundary - old.refUs;
+                    fPeerLastErrUs = d - floorDiv(d + slot / 2, slot) * slot;
+                }
+                peer.refUs = boundary;
+                peer.refSeq = (uint16_t)(nextSeq / pm * pm + pm);
+                peer.pm = pm;
+                peer.slotUs = slot;
+                sync = true;
+            }
+            if (tlen > 33)
+                parsePeerChanSeq(peer, v + 33, tlen - 33, ic, observedPrimary);
+        } else if (type == kAWDLChanSeqTLV) {
+            parsePeerChanSeq(peer, v, tlen, ic, observedPrimary);
+        }
+        off += 3 + tlen;
+    }
+    if (!sync)
+        return;
+    if (rxChan && known && peerScheduleFresh(old, rxUs)) {
+        if (unsigned predicted = peerChannelAt(old, rxUs)) {
+            if (predicted == rxChan)
+                fPeerPredHit++;
+            else
+                fPeerPredMiss++;
+        }
+    }
+    const bool hadPreferred = preferredPeerSchedule(now) != nullptr;
+    const bool hadReference = peerScheduleFresh(fPeers[fListenPeer], now);
+    IEEE80211_ADDR_COPY(&peer.mac, src);
+    peer.seenUs = rxUs;
+    fPeers[index] = peer;
+    if (!hadReference && peerScheduleFresh(peer, now))
+        fListenPeer = index;
+    fPeerUpdates++;
+    if ((fDataPlane && fDataPlane->txCount()) || fLowLatencyDataQCount)
+        kickDataTx(now, src);
+    // Finish the current TX window, then replace any pending channel hunt.
+    if (!fListenAlignedActive ||
+        (fListenNextHuntGapUs && !hadPreferred && preferredPeerSchedule(now)))
+        scheduleAlignedListen(MAX(now, fTxEndUs));
+}
+
+unsigned AirportItlwmAWDLInterface::
+channelSequenceIndex(uint16_t seq) const
+{
+    // reportDataPathEvents uses (seq % (count * step)) / step.
+    const unsigned step = static_cast<unsigned>(fChanSeq[kChanSeqStep]) + 1;
+    return (seq / step) % fChanSeq[kChanSeqCount];
+}
+
+uint8_t AirportItlwmAWDLInterface::
+ownChannelAt(uint16_t seq) const
+{
+    if (!fChanSeqValid)
+        return 0;
+    const auto *channels = reinterpret_cast<const apple80211_channel *>(fChanSeq + kChanSeqEntries);
+    const auto *c = &channels[channelSequenceIndex(seq)];
+    auto *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    if (c->flags & APPLE80211_C_FLAG_6GHZ) {
+        const uint32_t wide = APPLE80211_C_FLAG_40MHZ | APPLE80211_C_FLAG_80MHZ |
+            APPLE80211_C_FLAG_160MHZ | APPLE80211_C_FLAG_320MHZ;
+        if (!ic || ic->ic_awdl_listener_chan || ic->ic_awdl_home_chan || (c->flags & wide))
+            return 0;
+        return awdlChannelIndex(ic, c->channel, IEEE80211_CHAN_6GHZ);
+    }
+    if (ic && c->channel && c->channel == ic->ic_awdl_listener_rx_chan)
+        return ic->ic_awdl_listener_rx_chan;
+    // A standing link cannot follow the rest of the system's hopping sequence. Keep idle slots.
+    if (c->channel && ic && ic->ic_awdl_listener_chan)
+        return ic->ic_awdl_listener_chan;
+    if (c->channel && ic && ic->ic_awdl_home_chan)
+        return ic->ic_awdl_home_chan;
+    return (uint8_t)c->channel;
+}
+
+// Next available slot on our timeline. Channel 0 stays on infrastructure and
+// posts no AW start. Dwell for the run of equal-channel slots.
+bool AirportItlwmAWDLInterface::
+scheduleOwnListen(uint64_t afterUs, uint64_t requestAfterUs)
+{
+    if (!fListenTimer || !fAWRunning || !fChanSeqValid || !fController)
+        return false;
+    ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (!ic)
+        return false;
+    const bool associated = ic->ic_state == IEEE80211_S_RUN && ic->ic_bss &&
+        ic->ic_bss->ni_chan && ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC;
+    if (!associated && !ic->ic_awdl_standalone_roc)
+        return false;
+    unsigned home = associated ? ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : 0;
+    const bool homeOnly = associated && ic->ic_awdl_home_chan != 0;
+    const bool allowHome = !associated || homeOnly || awCanListenOnHome(ic, home);
+    const uint8_t listener = ic->ic_awdl_listener_chan;
+    const bool mldRoc = ic->ic_awdl_standalone_roc && !listener;
+    const uint8_t rxChannel = ic->ic_awdl_listener_rx_chan;
+    const auto usesRoc = [&](uint8_t channel) { return !listener || channel == rxChannel; };
+    const uint32_t standingLimit = listener ? ic->ic_awdl_listener_dwell_limit_tu : 0;
+    const bool protectOwnSlots = associated && ic->ic_awdl_listen_home && !homeOnly &&
+        (!listener || standingLimit || rxChannel);
+    const uint32_t homeTU = protectOwnSlots ? ic->ic_bss->ni_intval : 0;
+    const bool resumeSlot = mldRoc || protectOwnSlots || standingLimit || rxChannel;
+    const bool protectedListen = standingLimit || mldRoc || rxChannel;
+    const int64_t lead = protectedListen ? kProtectedListenLeadUs : kListenLeadUs;
+    if (homeOnly && home != ic->ic_awdl_home_chan)
+        return false;
+    uint64_t now = hostUs();
+    const auto *peer = preferredPeerSchedule(now);
+    ic->ic_awdl_want_data = peer || peerScheduleFresh(fPeers[fListenPeer], now);
+    updatePeerChannels(ic, now);
+    const uint64_t from = MAX(afterUs, now);
+    const auto armListen = [&](uint8_t chan, uint32_t dwell, uint64_t start,
+                               uint64_t txStart, uint64_t huntGapUs, uint64_t resumeUs = 0) {
+        if (huntGapUs) {
+            if (protectOwnSlots && usesRoc(chan) && chan != home)
+                start = MAX(start, fInfraNextRocUs);
+            if (standingLimit)
+                dwell = MIN(dwell, standingLimit);
+        }
+        fListenNextChan = chan;
+        fListenNextDwellTU = dwell;
+        fListenNextTxStartUs = txStart;
+        fListenNextEndUs = resumeSlot ? start + (uint64_t)dwell * 1024 : 0;
+        fListenNextResumeUs = resumeUs;
+        fListenNextHuntGapUs = huntGapUs;
+        uint64_t abs;
+        nanoseconds_to_absolutetime(start * 1000, &abs);
+        fListenTimer->cancelTimeout();
+        fListenTimer->wakeAtTime(abs);
+        fListenAlignedActive = true;
+        fListenAlignedAtUs = start;
+        if (huntGapUs)
+            fListenHunt++;
+        return true;
+    };
+    uint8_t observedTrafficChannel = 0;
+    if (protectOwnSlots && !peer) {
+        for (const auto &request : fPendingUnicastMI) {
+            if (request.expiresUs > now &&
+                (observedTrafficChannel = observedPeerChannel(now, request.peer)))
+                break;
+        }
+        if (!observedTrafficChannel && fTxPeerUs && now - fTxPeerUs <= kPeerReplaceUs)
+            observedTrafficChannel = observedPeerChannel(now, reinterpret_cast<const uint8_t *>(&fTxPeer));
+    }
+    uint8_t huntChan = 0;
+    uint64_t huntStart = 0;
+    uint64_t huntGap = 0;
+    const bool huntAllowed = mldRoc || protectOwnSlots || awHuntAllowed();
+    if (huntAllowed && !fHuntStartUs) {
+        fHuntStartUs = now;
+        fHuntNextUs = now + kHuntGapUs;
+    }
+    if (huntAllowed && !peer) {
+        uint8_t observed = 0;
+        for (const auto &request : fPendingUnicastMI) {
+            if (request.expiresUs > now && (observed = observedPeerChannel(now, request.peer)))
+                break;
+        }
+        if (!observed && fTxPeerUs && now - fTxPeerUs <= kPeerReplaceUs)
+            observed = observedPeerChannel(now, reinterpret_cast<const uint8_t *>(&fTxPeer));
+        if (!observed)
+            observed = observedPeerChannel(now);
+        const bool late = !observed && now - fHuntStartUs >= kHuntWindowUs;
+        // A 5 GHz infrastructure channel can also be an advertised AWDL channel.
+        uint8_t advertisedHome = 0;
+        if (associated && ic->ic_awdl_listen_home && home != 44 && home != 149 &&
+            IEEE80211_IS_CHAN_5GHZ(ic->ic_bss->ni_chan) &&
+            !(ic->ic_bss->ni_chan->ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC))) {
+            const auto *channels = reinterpret_cast<const apple80211_channel *>(fChanSeq + kChanSeqEntries);
+            for (unsigned i = 0; i < fChanSeq[kChanSeqCount]; i++) {
+                if (channels[i].channel == home && !(channels[i].flags & APPLE80211_C_FLAG_6GHZ)) {
+                    advertisedHome = (uint8_t)home;
+                    break;
+                }
+            }
+        }
+        const uint8_t huntChannels[] = { 6, 149, 6, 44, advertisedHome };
+        uint8_t list[nitems(huntChannels)];
+        unsigned n = 0;
+        for (uint8_t ch : huntChannels) {
+            if (ch && (allowHome || ch != home) &&
+                (!ic->ic_awdl_listen_home || isset(ic->ic_chan_active, ch)))
+                list[n++] = ch;
+        }
+        if (homeOnly || listener) {
+            huntChan = homeOnly ? home : listener;
+        } else if (observed && isset(ic->ic_chan_active, observed)) {
+            huntChan = observed;
+        } else if (n) {
+            huntChan = list[((now - fHuntStartUs) / kHuntStepUs) % n];
+        }
+        huntGap = late ? kHuntLateGapUs : kHuntGapUs;
+        huntStart = resumeSlot ? MAX(from, fHuntNextUs) : from + huntGap;
+        if (mldRoc && huntChan != home)
+            huntStart = MAX(huntStart, fInfraNextRocUs);
+        // Keep the P2P receive filter open while looking for the first sync frame.
+        ic->ic_awdl_want_data = 1;
+        if (huntChan && !mldRoc && !protectOwnSlots)
+            return armListen(huntChan, kHuntDwellTU, huntStart, 0, huntGap);
+        if (protectOwnSlots)
+            huntGap = MAX(huntGap, kCoexHuntGapUs);
+    }
+    const int64_t slot = (int64_t)slotUs();
+    const uint16_t pm = presenceMode();
+    // The peer we track (the phone during AirDrop) must be heard at least every
+    // few seconds or IO80211Family drops it from NDP (lastAF ~6 s). When our own
+    // slot keeps us home (or off AWDL) but the peer's slot at that time is on a
+    // non-home channel, listen there instead (on unless -itlawdlnopeerlisten).
+    const bool usePeer = awPeerListenAllowed() && peer;
+    struct ListenWindow {
+        uint64_t requestUs, endUs, txStartUs;
+        uint32_t dwell;
+        uint8_t channel;
+        bool peer;
+    };
+    const auto findListen = [&](uint64_t searchFrom, uint64_t notBefore) -> ListenWindow {
+        int64_t k = resumeSlot ? floorDiv((int64_t)searchFrom - fRefUs, slot) :
+            floorDiv((int64_t)searchFrom + lead - fRefUs, slot) + 1;
+        for (int i = 0; i < 32; i++, k++) {
+            uint16_t seq = (uint16_t)(fRefSeq + k * pm);
+            uint8_t chan = ownChannelAt(seq);
+            const int64_t slotStart = fRefUs + k * slot;
+            int64_t listenStart = slotStart, listenEnd = slotStart + slot;
+            const bool peerWindow = usePeer && (homeOnly || !chan || (chan == home && !allowHome));
+            const bool observedWindow = !chan && observedTrafficChannel;
+            if (observedWindow) {
+                // ADDBA can reveal the peer's channel before we have its AW sequence.
+                chan = observedTrafficChannel;
+            } else if (peerWindow) {
+                // A peer slot can begin anywhere in our slot. Use the overlap with
+                // its actual channel rather than listening on the midpoint's channel early.
+                const auto overlap = ItlAWDL::peerWindow(MAX(slotStart, (int64_t)searchFrom),
+                    slotStart + slot, peer->refUs, peer->slotUs,
+                    [&](int64_t t) { return peerChannelAt(*peer, (uint64_t)t); },
+                    [&](unsigned pc) {
+                        return (allowHome || pc != home) && (!homeOnly || pc == home) &&
+                            (!listener || pc == listener || pc == rxChannel);
+                    });
+                chan = overlap.channel;
+                if (chan) {
+                    listenStart = overlap.startUs;
+                    listenEnd = overlap.endUs;
+                }
+            }
+            if (!chan || (!allowHome && chan == home) || (listener && chan != listener && chan != rxChannel) ||
+                (protectOwnSlots && !isset(ic->ic_chan_active, chan)))
+                continue;
+            if (!peerWindow && !observedWindow) {
+                unsigned run = 1;
+                while (run < 16 && ownChannelAt((uint16_t)(seq + run * pm)) == chan)
+                    run++;
+                listenEnd = slotStart + run * slot;
+            }
+            // A late wakeup can still use the remainder of an advertised slot.
+            int64_t start = resumeSlot ? MAX((int64_t)notBefore, listenStart - lead) : listenStart - lead;
+            if (resumeSlot && (listenEnd <= (int64_t)searchFrom || listenEnd - start < kListenDwellMinTU * 1024))
+                continue;
+            uint32_t dwell = MIN((uint32_t)((listenEnd - start) / 1024), fListenDwellTU);
+            if (protectOwnSlots && usesRoc(chan) && chan != home && start < (int64_t)fInfraNextRocUs) {
+                const int64_t end = start + (int64_t)dwell * 1024;
+                start = (int64_t)fInfraNextRocUs;
+                if (end - start < kListenDwellMinTU * 1024)
+                    continue;
+                dwell = (uint32_t)((end - start) / 1024);
+            }
+            if (standingLimit)
+                dwell = MIN(dwell, standingLimit);
+            const uint64_t txStart = protectedListen ? (uint64_t)listenStart :
+                (peerWindow || observedWindow) ? 0 : (uint64_t)slotStart;
+            return { (uint64_t)start, (uint64_t)listenEnd, txStart, dwell, chan, peerWindow };
+        }
+        return {};
+    };
+
+    const uint64_t notBefore = standingLimit && requestAfterUs ? MAX(requestAfterUs, now) : from;
+    auto window = findListen(from, notBefore);
+    if (window.channel) {
+        // Fit a social-channel search between advertised windows, including the return home.
+        if (mldRoc && huntChan && huntStart < window.requestUs) {
+            const uint32_t gapTU = (uint32_t)((window.requestUs - huntStart) / 1024);
+            const uint32_t returnHomeTU = huntChan != home ? homeTU : 0;
+            if (gapTU >= returnHomeTU + kListenDwellMinTU)
+                return armListen(huntChan, MIN(kHuntDwellTU, gapTU - returnHomeTU), huntStart, 0, huntGap);
+        }
+        uint64_t resumeUs = 0;
+        const uint64_t dwellEnd = window.requestUs + uint64_t(window.dwell) * 1024;
+        if (standingLimit && fListenEveryNth == 1 && window.endUs - dwellEnd < (uint64_t)lead) {
+            const auto next = findListen(window.endUs, window.requestUs);
+            if (next.channel && next.txStartUs >= window.endUs && next.requestUs < dwellEnd &&
+                next.requestUs - window.requestUs >= kListenDwellMinTU * 1024) {
+                window.dwell = (uint32_t)((next.requestUs - window.requestUs) / 1024);
+                // Skip the trimmed tail when selecting the following run.
+                resumeUs = window.endUs;
+            }
+        }
+        if (window.peer)
+            fListenPeerSlots++;
+        return armListen(window.channel, window.dwell, window.requestUs, window.txStartUs, 0, resumeUs);
+    }
+    if (huntChan)
+        return armListen(huntChan, kHuntDwellTU, huntStart, 0, huntGap);
+    fListenNoSlot++;
+    return false;
+}
+
+void AirportItlwmAWDLInterface::
+scheduleAlignedListen(uint64_t afterUs, uint64_t requestAfterUs)
+{
+    fListenAlignedActive = false;
+    fListenAlignedAtUs = 0;
+    fListenNextTxStartUs = fListenNextEndUs = fListenNextResumeUs = fListenNextHuntGapUs = 0;
+    if (awDataAllowed()) {
+        scheduleOwnListen(afterUs, requestAfterUs);
+        return;
+    }
+    if (!fListenTimer || !fListenAlign || !fAWRunning || !fController)
+        return;
+    const uint64_t now = hostUs();
+    const auto &peer = fPeers[fListenPeer];
+    if (!peerScheduleFresh(peer, now))
+        return;
+    ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (!ic || ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss)
+        return;
+    unsigned home = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
+    unsigned forced = awListenChannelOverride();
+    int64_t slot = peer.slotUs;
+    uint64_t from = afterUs > now ? afterUs : now;
+    int64_t k = floorDiv((int64_t)from + kListenLeadUs - peer.refUs, slot) + 1;
+    for (int i = 0; i < 32; i++, k++) {
+        uint16_t seq = (uint16_t)(peer.refSeq + k * peer.pm);
+        unsigned chan = peer.channels[(seq / peer.pm) % 16];
+        if (!chan || (chan == home && !awCanListenOnHome(ic, home)) || (forced && chan != forced))
+            continue;
+        // Stay for the whole run of slots on this channel, up to the dwell limit.
+        unsigned run = 1;
+        while (run < 16 && peer.channels[((seq / peer.pm) + run) % 16] == chan)
+            run++;
+        uint32_t dwell = (uint32_t)((run * slot + kListenLeadUs) / 1024);
+        if (dwell > fListenDwellTU)
+            dwell = fListenDwellTU;
+        fListenNextChan = (uint8_t)chan;
+        fListenNextDwellTU = dwell;
+        const uint64_t scheduledUs = (uint64_t)(peer.refUs + k * slot - kListenLeadUs);
+        uint64_t abs;
+        nanoseconds_to_absolutetime(scheduledUs * 1000, &abs);
+        fListenTimer->cancelTimeout();
+        fListenTimer->wakeAtTime(abs);
+        fListenAlignedActive = true;
+        fListenAlignedAtUs = scheduledUs;
+        return;
+    }
+    fListenNoSlot++;
+}
+
+void AirportItlwmAWDLInterface::
+listenTimerFired(OSObject *owner, IOTimerEventSource *timer)
+{
+    AirportItlwmAWDLInterface *that = OSDynamicCast(AirportItlwmAWDLInterface, owner);
+    if (!that)
+        return;
+    if (!that->fListenAlignedActive || !that->fAWRunning || !that->fController) {
+        that->fListenAlignedActive = false;
+        that->fListenAlignedAtUs = 0;
+        return;
+    }
+    const uint64_t now = hostUs();
+    const uint8_t chan = that->fListenNextChan;
+    const uint64_t txStart = that->fListenNextTxStartUs;
+    const uint64_t end = that->fListenNextEndUs;
+    const uint64_t resumeUs = that->fListenNextResumeUs;
+    uint32_t dwell = that->fListenNextDwellTU;
+    const uint64_t huntGap = that->fListenNextHuntGapUs;
+    if (end) {
+        const uint64_t remainingTU = end > now ? (end - now) / 1024 : 0;
+        if (remainingTU < kListenDwellMinTU) {
+            that->scheduleAlignedListen(resumeUs ? resumeUs : MAX(now, end), resumeUs ? end : 0);
+            return;
+        }
+        dwell = (uint32_t)MIN(dwell, remainingTU);
+    }
+    uint64_t nextListen = end ? end : now + (uint64_t)dwell * 1024;
+    ieee80211com *ic = that->fController->fHalService->get80211Controller();
+    const bool associated = ic && ic->ic_state == IEEE80211_S_RUN && ic->ic_bss &&
+        ic->ic_bss->ni_chan && ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC;
+    if (ic && ic->ic_awdl_listen && (associated || ic->ic_awdl_standalone_roc)) {
+        unsigned home = associated ? ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : 0;
+        const bool matches = !associated ? true : ic->ic_awdl_home_chan ?
+            home == ic->ic_awdl_home_chan && chan == home :
+            home != chan || awCanListenOnHome(ic, home);
+        if (matches && !(++that->fListenSlot % that->fListenEveryNth)) {
+            // RX can run while the firmware command is waiting for its reply.
+            // Only a hunt still waiting on its timer may be replaced by RX.
+            that->fListenNextHuntGapUs = 0;
+            const bool offChannel = associated && ic->ic_awdl_listen_home &&
+                (!ic->ic_awdl_listener_chan || ic->ic_awdl_listener_dwell_limit_tu ||
+                 chan == ic->ic_awdl_listener_rx_chan) &&
+                !ic->ic_awdl_home_chan && chan != home;
+            const bool rocChannel = !ic->ic_awdl_listener_chan || chan == ic->ic_awdl_listener_rx_chan;
+            if (offChannel && rocChannel && now < that->fInfraNextRocUs) {
+                --that->fListenSlot;
+                that->scheduleAlignedListen(that->fInfraNextRocUs);
+                return;
+            }
+            // A full AW can fit within one beacon interval. Return home for
+            // the next full interval before asking for another foreign channel.
+            const uint32_t homeTU = associated ? ic->ic_bss->ni_intval : 0;
+            if (offChannel && homeTU)
+                dwell = MIN(dwell, homeTU);
+            const uint64_t dwellEnd = now + (uint64_t)dwell * 1024;
+            const uint8_t previousListener = ic->ic_awdl_listener_chan;
+            const int err = that->startListen(chan, dwell, home, true);
+            if (!that->fAWRunning || !that->fListenAlignedActive ||
+                that->fListenNextEndUs != end || that->fListenNextChan != chan ||
+                that->fListenNextTxStartUs != txStart || that->fListenNextResumeUs != resumeUs)
+                return;
+            if (!previousListener && ic->ic_awdl_listener_chan && ic->ic_awdl_listener_chan != chan) {
+                that->scheduleAlignedListen(hostUs());
+                return;
+            }
+            if (huntGap)
+                that->fHuntNextUs = dwellEnd + huntGap;
+            if (!err) {
+                if (awDataAllowed())
+                    that->fListenOwn++;
+                const uint16_t sessionLimit = ic->ic_awdl_listener_dwell_limit_tu;
+                const uint64_t txEnd = sessionLimit ?
+                    MIN(dwellEnd, now + uint64_t(sessionLimit) * 1024) : dwellEnd;
+                // The first window can establish a listener after the timer was armed as ROC.
+                if (sessionLimit) {
+                    nextListen = MIN(nextListen, txEnd);
+                    if (resumeUs)
+                        that->fListenHandover++;
+                }
+                if (chan != ic->ic_awdl_listener_rx_chan || chan == ic->ic_awdl_listener_tx_chan)
+                    that->scheduleTx(chan, txStart ? txStart : now + kListenLeadUs, txEnd);
+                if (offChannel && rocChannel) {
+                    that->fInfraNextRocUs = dwellEnd + (uint64_t)homeTU * 1024;
+                    nextListen = dwellEnd;
+                }
+            } else if (end && !huntGap && (err == EBUSY || err == EAGAIN)) {
+                // A previous ROC can still be waiting for its END notification.
+                const uint64_t retryTU = ic->ic_awdl_listener_dwell_limit_tu ? 1 : 4;
+                const uint64_t retry = hostUs() + retryTU * 1024;
+                if (retry + kListenDwellMinTU * 1024 <= end) {
+                    --that->fListenSlot;
+                    uint64_t abs;
+                    nanoseconds_to_absolutetime(retry * 1000, &abs);
+                    timer->wakeAtTime(abs);
+                    that->fListenAlignedAtUs = retry;
+                    return;
+                }
+            }
+        }
+    }
+    that->scheduleAlignedListen(resumeUs ? resumeUs : nextListen, resumeUs ? end : 0);
+}
+
+#pragma mark - stage 3 step 1: transmit (host side of the firmware PSF / MI engine)
+
+// The peer manager hands down TLVs only (see updateSyncFrameTemplate). Broadcom firmware
+// adds the 802.11 header, the AWDL fixed header, the synchronization
+// parameters (TLV 4) and the channel sequence (TLV 18). We do the same and
+// send during an aligned listen dwell, on the P2P station's queue, in the
+// peer's AW: PSF at 1 ms, data at 4 ms and MI at its requested offset.
+static const uint8_t kAWDLBssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+static const uint32_t kTxPSFAtUs = 1000;
+static const uint32_t kTxDataAtUs = 4000;
+enum : uint8_t {
+    kAWDLSubtypePSF = 0,
+    kAWDLSubtypeMI = 3,
+};
+
+void AirportItlwmAWDLInterface::
+scheduleTx(uint8_t chan, uint64_t slotStartUs, uint64_t windowEndUs)
+{
+    if (!awTxAllowed() || !fTxTimer || !fAWRunning)
+        return;
+    fTxChan = chan;
+    fTxSlotUs = slotStartUs;
+    fTxEndUs = windowEndUs;
+    fTxDataUs = kTxDataAtUs;
+    fPeerPauseUs = 0;
+    if (fController->fHalService->get80211Controller()->ic_awdl_peer_pause)
+        fPeerPauseUs = hostUs();
+    fTxPollUs = 0;
+    fTxUnicastMIUs = 0;
+    fTxMIRetryUs = 0;
+    for (const auto &request : fPendingUnicastMI) {
+        if (request.expiresUs > slotStartUs) {
+            fTxUnicastMIUs = slotStartUs;
+            break;
+        }
+    }
+    fTxPending = kTxPendingPSF | kTxPendingData;
+    if (fController->fHalService->get80211Controller()->ic_awdl_service_ba)
+        fTxPending |= kTxPendingBA;
+    if (fMITmplLen && fChanSeqValid) {
+        const int64_t k = floorDiv(static_cast<int64_t>(slotStartUs) - fRefUs,
+            static_cast<int64_t>(slotUs()));
+        const uint16_t awSequence = static_cast<uint16_t>(fRefSeq + k * presenceMode());
+        const unsigned slot = channelSequenceIndex(awSequence);
+        // Tahoe 25G229 tests miBitmap with 1 << channel-sequence slot.
+        fTxMISlot = static_cast<uint8_t>(MIN(slot, 15U));
+        fTxPending |= kTxPendingMI;
+    }
+    scheduleTxTimer();
+}
+
+uint64_t AirportItlwmAWDLInterface::
+updatePeerPauses(ieee80211com *ic, uint64_t now)
+{
+    if (!ic || !ic->ic_awdl_peer_pause || !ic->ic_awdl_listener_chan ||
+        (ic->ic_state != IEEE80211_S_RUN && !ic->ic_awdl_standalone_roc))
+        return 0;
+    const uint8_t channel = ic->ic_awdl_listener_chan;
+    uint8_t away[nitems(fPeers)][IEEE80211_ADDR_LEN];
+    unsigned count = 0;
+    uint64_t next = UINT64_MAX;
+    constexpr uint64_t observedUs = 4 * 1024;
+    for (const auto &peer : fPeers) {
+        if (!peerScheduleFresh(peer, now) || !peer.slotUs || !peer.pm)
+            continue;
+        const int64_t slot = floorDiv((int64_t)now - peer.refUs, peer.slotUs);
+        next = MIN(next, (uint64_t)(peer.refUs + (slot + 1) * peer.slotUs));
+        next = MIN(next, peer.seenUs + kPeerStaleUs + 1);
+        const bool heardHere = peer.observedChannel == channel && peer.observedUs &&
+            now >= peer.observedUs && now - peer.observedUs < observedUs;
+        if (heardHere)
+            next = MIN(next, peer.observedUs + observedUs);
+        else if (peerChannelAt(peer, now) != channel) {
+            IEEE80211_ADDR_COPY(away[count], &peer.mac);
+            count++;
+        }
+    }
+    const int error = ic->ic_awdl_peer_pause(ic, away, count);
+    if (error == ENOTSUP)
+        return 0;
+    if (error)
+        next = MIN(next, now + 1024);
+    return next == UINT64_MAX ? 0 : next;
+}
+
+void AirportItlwmAWDLInterface::
+scheduleTxTimer()
+{
+    uint64_t nextUs = 0xffffffffffffffffULL;
+    if (fTxPending & kTxPendingBA)
+        nextUs = 0;
+    if (fTxPending & kTxPendingPSF)
+        nextUs = MIN(nextUs, kTxPSFAtUs);
+    if ((fTxPending & kTxPendingData) && fTxDataUs < nextUs)
+        nextUs = fTxDataUs;
+    uint64_t next = nextUs == UINT64_MAX ? fTxEndUs : fTxSlotUs + nextUs;
+    if (fTxPending & kTxPendingMI)
+        next = MIN(next, MAX(fTxSlotUs + (fMIFresh ? 0 : fTxMIOffsetUs), fTxMIRetryUs));
+    if (fTxUnicastMIUs)
+        next = MIN(next, fTxUnicastMIUs);
+    next = (fTxPending || fTxUnicastMIUs) ? MIN(fTxEndUs, MAX(next, fTxPollUs)) : UINT64_MAX;
+    if (fPeerPauseUs)
+        next = MIN(next, fPeerPauseUs);
+    if (next == UINT64_MAX)
+        return;
+    uint64_t abs;
+    nanoseconds_to_absolutetime(next * 1000, &abs);
+    fTxTimer->cancelTimeout();
+    fTxTimer->wakeAtTime(abs);
+}
+
+void AirportItlwmAWDLInterface::
+txTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    AirportItlwmAWDLInterface *that = OSDynamicCast(AirportItlwmAWDLInterface, owner);
+    if (!that || !that->fAWRunning)
+        return;
+    uint64_t now = hostUs();
+    ieee80211com *ic = that->fController->fHalService->get80211Controller();
+    if (that->fPeerPauseUs && now >= that->fPeerPauseUs)
+        that->fPeerPauseUs = that->updatePeerPauses(ic, now);
+    if (now >= that->fTxEndUs || (!that->fTxPending && !that->fTxUnicastMIUs)) {
+        that->fTxPending = 0;
+        that->fTxUnicastMIUs = 0;
+        if (that->fPeerPauseUs)
+            that->scheduleTxTimer();
+        return;
+    }
+    if (now < that->fTxSlotUs) {
+        that->scheduleTxTimer();
+        return;
+    }
+    if (!ic || (ic->ic_awdl_tx_ready && !ic->ic_awdl_tx_ready(ic, that->fTxChan))) {
+        that->fTxPollUs = now + 1024;
+        that->scheduleTxTimer();
+        return;
+    }
+    that->fTxPollUs = 0;
+    if (that->fTxPending & kTxPendingBA) {
+        if (ic->ic_awdl_service_ba && ic->ic_awdl_service_ba(ic) &&
+            now + 1024 < that->fTxEndUs)
+            that->fTxPollUs = now + 1024;
+        else
+            that->fTxPending &= ~kTxPendingBA;
+    }
+    uint64_t elapsed = now - that->fTxSlotUs;
+    // An announcement whose content changed goes out at the start of the window, before the sync frame; otherwise at
+    // the offset macOS asked for, after it.
+    const bool miFirst = that->fMIFresh;
+    auto announce = [&]() {
+        if (!(that->fTxPending & kTxPendingMI) || now < that->fTxMIRetryUs ||
+            elapsed < (that->fMIFresh ? 0 : that->fTxMIOffsetUs))
+            return;
+        int err = 0;
+        if (that->fMITmplLen && (that->fTxMIBitmap & (1U << that->fTxMISlot))) {
+            static const uint8_t group[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+            const uint64_t at = that->dataTxTime(group, that->fTxChan, now, that->fTxEndUs);
+            if (at != now) {
+                that->fTxMIRetryUs = at;
+                return;
+            }
+            err = that->sendAWDLFrame(true, that->fTxChan, nullptr, that->fMITmpl, that->fMITmplLen);
+            if (!err && that->fMIFresh) {
+                that->fMIFresh = false;
+                that->fTxMIFirst++;
+            }
+        }
+        if (err == EAGAIN || err == EBUSY || err == ENOBUFS)
+            that->fTxPollUs = now + 1024;
+        else
+            that->fTxPending &= ~kTxPendingMI;
+    };
+    if (miFirst)
+        announce();
+    if ((that->fTxPending & kTxPendingPSF) && elapsed >= kTxPSFAtUs) {
+        int err = 0;
+        if (that->fAfTxMode == 3 && !that->isSyncMaster())
+            that->fTxSkipMode++;
+        else if (that->fSyncTmplLen)
+            err = that->sendAWDLFrame(false, that->fTxChan, nullptr, that->fSyncTmpl, that->fSyncTmplLen);
+        if (err == EAGAIN || err == EBUSY || err == ENOBUFS)
+            that->fTxPollUs = now + 1024;
+        else
+            that->fTxPending &= ~kTxPendingPSF;
+    }
+    if (!miFirst)
+        announce();
+    if (that->fTxUnicastMIUs && now >= that->fTxUnicastMIUs)
+        that->sendPendingUnicastMI(hostUs());
+    if ((that->fTxPending & kTxPendingData) && elapsed >= that->fTxDataUs) {
+        uint64_t retryAt = that->fTxEndUs;
+        if (awDataAllowed()) {
+            that->flushData(ic, true, now, retryAt);
+            that->flushData(ic, false, now, retryAt);
+            that->updatePeerChannels(ic, now);
+        }
+        if (retryAt < that->fTxEndUs)
+            that->fTxDataUs = retryAt - that->fTxSlotUs;
+        else
+            that->fTxPending &= ~kTxPendingData;
+    }
+    if (that->fTxPending || that->fTxUnicastMIUs || that->fPeerPauseUs)
+        that->scheduleTxTimer();
+    if (((that->fTxPSF + that->fTxMI + that->fTxRefused) & 0x1f) <= 1)
+        that->publishTxState();
+}
+
+// Sync parameters TLV as parsed by IO80211AWDLPeer::parseAwdlSyncParamsTlv
+// (same layout as OWL's awdl_sync_params_tlv), times from our AW timeline.
+size_t AirportItlwmAWDLInterface::
+buildAWDLFrame(uint8_t *buf, size_t cap, bool mi, uint8_t chan, uint64_t nowUs,
+    const uint8_t *destination, const uint8_t *payload, size_t payloadLen)
+{
+    const size_t tmplLen = payloadLen;
+    if (tmplLen && !payload)
+        return 0;
+    // Channel entries are 2 bytes (op class encoding): the receiver's
+    // IO80211AWDLPeerManager::isValidChanSeqTlv wants at least 2 * count + 2
+    // bytes and drops the whole frame otherwise (iPhone: "bad chan seq tlv",
+    // parse error reason 1, with the 1-byte encoding).
+    const size_t syncLen = 3 + 33 + 6 + 32 + 2;
+    const size_t seqLen = 3 + 6 + 32 + 3;
+    size_t need = sizeof(struct ieee80211_frame) + kAWDLFixedHeaderLen + syncLen + seqLen + tmplLen;
+    if (need > cap)
+        return 0;
+    memset(buf, 0, need);
+
+    struct ieee80211_frame *wh = (struct ieee80211_frame *)buf;
+    wh->i_fc[0] = IEEE80211_FC0_VERSION_0 | IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_ACTION;
+    if (destination)
+        memcpy(wh->i_addr1, destination, 6);
+    else
+        memset(wh->i_addr1, 0xff, 6);
+    memcpy(wh->i_addr2, &fMac, 6);
+    auto *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    memcpy(wh->i_addr3, ic && ic->ic_awdl_bssid_valid ? ic->ic_awdl_bssid : kAWDLBssid, 6);
+    uint16_t sc = (uint16_t)(fTxSeq++ << 4);
+    wh->i_seq[0] = sc & 0xff;
+    wh->i_seq[1] = sc >> 8;
+
+    uint8_t *af = buf + sizeof(*wh);
+    af[0] = 127;
+    af[1] = 0x00; af[2] = 0x17; af[3] = 0xf2;
+    af[4] = 8;
+    af[5] = 0x10;           // version 1.0; IO80211 rejects 0 (actionFrameHasCorrectOUI)
+    af[6] = mi ? kAWDLSubtypeMI : kAWDLSubtypePSF;
+    af[7] = 0;
+    uint32_t t = (uint32_t)nowUs;
+    memcpy(af + 8, &t, 4);  // phy_tx
+    memcpy(af + 12, &t, 4); // target_tx
+
+    // Our timeline: the extended AW (slot) we are in and the next boundary.
+    uint16_t pm = presenceMode();
+    uint32_t period = fSyncParams.availability_window_period;
+    if (period < 4 || period > 64)
+        period = 16;
+    int64_t slot = (int64_t)slotUs();
+    int64_t k = floorDiv((int64_t)nowUs - fRefUs, slot);
+    int64_t start = fRefUs + k * slot;
+    uint16_t seq = (uint16_t)(fRefSeq + k * pm);
+    uint16_t curAW = (uint16_t)(seq + ((int64_t)nowUs - start) / ((int64_t)period * 1024));
+    uint16_t down = (uint16_t)((start + slot - (int64_t)nowUs + 1023) / 1024);
+    unsigned count = fChanSeqValid ? fChanSeq[kChanSeqCount] : 0;
+    const uint8_t listenerChan = ic ? ic->ic_awdl_listener_chan : 0;
+    auto chanAt = [&](uint16_t s) -> uint8_t {
+        if (!count)
+            return listenerChan ? listenerChan : 6;
+        return ownChannelAt(s);
+    };
+    const ether_addr &master = isSyncMaster() ? fMac : fSyncMaster;
+    uint8_t masterChan = isSyncMaster() && listenerChan ? listenerChan :
+        (fMasterChannel ? (uint8_t)fMasterChannel : 6);
+
+    uint8_t *p = af + kAWDLFixedHeaderLen;
+    auto put16 = [](uint8_t *q, uint16_t v) { q[0] = v & 0xff; q[1] = v >> 8; };
+    // Global operating class of a 20 MHz channel (IEEE 802.11 Annex E).
+    auto channelNumber = [ic](uint8_t channel) -> uint8_t {
+        if (ic && channel && IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[channel]))
+            return ieee80211_chan2number(ic, &ic->ic_channels[channel]);
+        return channel;
+    };
+    auto opClass = [ic](uint8_t c) -> uint8_t {
+        if (ic && c && IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[c])) return 131;
+        if (!c) return 0;
+        if (c <= 13) return 81;
+        if (c <= 48) return 115;
+        if (c <= 64) return 118;
+        if (c <= 144) return 121;
+        return 124;
+    };
+    auto chanSeq = [&](uint8_t *q) {
+        q[0] = 15;          // count - 1
+        q[1] = 3;           // op class encoding: channel, op class
+        // Header bytes as AppleBCMWLANProximityInterface::buildAWDLChanSequence
+        // takes them from the system's sequence: step +7, duplicate +8,
+        // fill +9 (255 = 0xffff, repeat the current channel).
+        q[2] = fChanSeqValid ? fChanSeq[8] : 0;
+        q[3] = fChanSeqValid ? fChanSeq[kChanSeqStep] : (uint8_t)(pm - 1);
+        uint8_t fill = fChanSeqValid ? fChanSeq[9] : 255;
+        if (listenerChan && fill && fill != 255) {
+            fill = listenerChan;
+        } else if (fill && fill != 255 && fChanSeqValid) {
+            const auto *entries = reinterpret_cast<const apple80211_channel *>(fChanSeq + kChanSeqEntries);
+            bool six = false, other = false;
+            for (unsigned i = 0; i < count; i++) {
+                if (entries[i].channel != fill)
+                    continue;
+                if (entries[i].flags & APPLE80211_C_FLAG_6GHZ)
+                    six = true;
+                else
+                    other = true;
+            }
+            if (six) {
+                const uint8_t index = other ? 0 : awdlChannelIndex(ic, fill, IEEE80211_CHAN_6GHZ);
+                fill = index ? index : 255;
+            }
+        }
+        put16(q + 4, fill == 255 ? 0xffff : (uint16_t)(channelNumber(fill) | (opClass(fill) << 8)));
+        for (unsigned i = 0; i < 16; i++) {
+            uint8_t c = chanAt((uint16_t)(i * pm));
+            q[6 + 2 * i] = channelNumber(c);
+            q[7 + 2 * i] = opClass(c);
+        }
+    };
+    p[0] = kAWDLSyncParamsTLV;
+    put16(p + 1, (uint16_t)(syncLen - 3));
+    uint8_t *v = p + 3;
+    // This field describes the current extended AW, whose sequence is below.
+    const uint8_t currentChannel = count ? chanAt(seq) : 0;
+    v[0] = channelNumber(currentChannel ? currentChannel : chan);
+    put16(v + 1, down);                     // tx_down_counter
+    v[3] = masterChan;
+    v[4] = 0;                               // guard time
+    put16(v + 5, (uint16_t)period);         // aw_period
+    put16(v + 7, (uint16_t)(fSyncParams.synchronization_frame_period ?: IEEE80211_AWDL_DEFAULT_SYNC_PERIOD_TU));
+    put16(v + 9, 0x1800);                   // flags, as OWL
+    put16(v + 11, (uint16_t)period);        // aw_ext_length (16, else "Zero AWExt")
+    put16(v + 13, (uint16_t)period);        // aw_com_length
+    int64_t rem = (int64_t)period - (int64_t)((nowUs - start) / 1024);
+    put16(v + 15, (uint16_t)(rem > 0 ? rem : 0));
+    v[17] = v[18] = v[19] = v[20] = (uint8_t)(pm - 1);
+    memcpy(v + 21, &master, 6);
+    v[27] = (uint8_t)pm;
+    put16(v + 29, curAW);                   // next_aw_seq
+    put16(v + 31, curAW);                   // ap_alignment
+    chanSeq(v + 33);
+    p += syncLen;
+
+    p[0] = kAWDLChanSeqTLV;
+    put16(p + 1, (uint16_t)(seqLen - 3));
+    chanSeq(p + 3);
+    p += seqLen;
+
+    if (tmplLen)
+        memcpy(p, payload, tmplLen);
+    return need;
+}
+
+int AirportItlwmAWDLInterface::
+sendAWDLFrame(bool mi, uint8_t chan, const uint8_t *destination,
+    const uint8_t *payload, size_t payloadLen)
+{
+    ieee80211com *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    if (!ic || !ic->ic_awdl_tx)
+        return ENXIO;
+    static uint8_t frame[2048];             // work loop only
+    size_t len = buildAWDLFrame(frame, sizeof(frame), mi, chan, hostUs(),
+        destination, payload, payloadLen);
+    if (!len) {
+        fTxLastErr = 0x100;
+        fTxRefused++;
+        return EMSGSIZE;
+    }
+    int err = ic->ic_awdl_tx(ic, chan, frame, len);
+    if (err) {
+        fTxRefused++;
+        fTxLastErr = err;
+        return err;
+    }
+    fTxLastLen = (uint32_t)len;
+    if (mi)
+        fTxMI++;
+    else
+        fTxPSF++;
+    return 0;
+}
+
+void AirportItlwmAWDLInterface::
+sendPendingUnicastMI(uint64_t now)
+{
+    fTxUnicastMIUs = 0;
+    if (fAfTxMode == 3 || now >= fTxEndUs)
+        return;
+    for (auto &request : fPendingUnicastMI) {
+        if (request.expiresUs <= now) {
+            request.expiresUs = 0;
+            continue;
+        }
+        uint64_t retry = 0;
+        if (findPeerSchedule(request.peer, now)) {
+            const uint64_t next = dataTxTime(request.peer, fTxChan, now, fTxEndUs);
+            if (next != now)
+                retry = next;
+        } else {
+            const uint8_t observed = observedPeerChannel(now, request.peer);
+            if ((observed ? observed : request.channel) != fTxChan)
+                continue;
+        }
+        if (!retry) {
+            const int err = sendAWDLFrame(true, fTxChan, request.peer, request.payload, request.length);
+            if (err == EAGAIN || err == EBUSY || err == ENOBUFS || err == EINPROGRESS)
+                retry = now + 1024;
+            else
+                request.expiresUs = 0;
+        }
+        if (retry && retry < fTxEndUs && retry < request.expiresUs &&
+            (!fTxUnicastMIUs || retry < fTxUnicastMIUs))
+            fTxUnicastMIUs = retry;
+        now = hostUs();
+        if (now >= fTxEndUs)
+            break;
+    }
+}
+
+void AirportItlwmAWDLInterface::
+kickDataTx(uint64_t now, const uint8_t *destination)
+{
+    if (!fAWRunning || !fTxTimer || now < fTxSlotUs || now >= fTxEndUs)
+        return;
+    const uint64_t start = MAX(fTxSlotUs + kTxDataAtUs, now);
+    const uint64_t scheduled = (fTxPending & kTxPendingData) ? fTxSlotUs + fTxDataUs : fTxEndUs;
+    if (scheduled <= start)
+        return;
+    const uint64_t next = destination ? dataTxTime(destination, fTxChan, start, fTxEndUs) : start;
+    if (next >= scheduled)
+        return;
+    fTxPending |= kTxPendingData;
+    fTxDataUs = next - fTxSlotUs;
+    scheduleTxTimer();
+}
+
+static const uint64_t kDataMaxAgeUs = 10000000;
+
+// Keep held frames in order per destination while other destinations can use this window.
+void AirportItlwmAWDLInterface::
+flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
+{
+    auto transmit = lowLatency ? ic->ic_awdl_llw_tx : ic->ic_awdl_tx;
+    if (!transmit || (!lowLatency && !dataPlaneActive()))
+        return;
+    const bool sky = !lowLatency;
+    const unsigned count = lowLatency ? fLowLatencyDataQCount : fDataPlane->txCount();
+    if (!count)
+        return;
+    auto *queue = fLowLatencyDataQ;
+    auto *queuedUs = fLowLatencyDataQUs;
+    const auto slot = [&](unsigned index) { return (fLowLatencyDataQHead + index) % kLowLatencyQueueLen; };
+    const auto lengthAt = [&](unsigned index) -> size_t {
+        if (sky) {
+            size_t length = 0;
+            uint64_t queued = 0;
+            return fDataPlane->txFrameAt(index, length, queued) ? length : 0;
+        }
+        mbuf_t item = queue[slot(index)];
+        return item ? mbuf_pkthdr_len(item) : 0;
+    };
+    const auto copyAt = [&](unsigned index, size_t offset, size_t length, void *dst) -> int {
+        if (sky) {
+            size_t total = 0;
+            uint64_t queued = 0;
+            const uint8_t *item = fDataPlane->txFrameAt(index, total, queued);
+            if (!item || offset + length > total)
+                return EINVAL;
+            memcpy(dst, item + offset, length);
+            return 0;
+        }
+        return length && mbuf_copydata(queue[slot(index)], offset, length, dst) ? EINVAL : 0;
+    };
+    const auto queuedAt = [&](unsigned index) -> uint64_t {
+        if (sky) {
+            size_t length = 0;
+            uint64_t queued = 0;
+            fDataPlane->txFrameAt(index, length, queued);
+            return queued;
+        }
+        return queuedUs[slot(index)];
+    };
+    const auto keepAt = [&](unsigned index, unsigned to) {
+        if (sky) {
+            fDataPlane->txKeep(index, to);
+            return;
+        }
+        queue[slot(to)] = queue[slot(index)];
+        queuedUs[slot(to)] = queuedUs[slot(index)];
+    };
+    ifnet_t ifp = nullptr;
+    if (lowLatency) {
+#ifdef AIRPORT_WCL
+        auto *llw = fController->fLLWBsdIf;
+        ifp = llw ? llw->getIfnet() : nullptr;
+#endif
+    }
+    static uint8_t frame[2048]; // work loop only
+    const size_t hdr = sizeof(struct ieee80211_frame);
+    const size_t header = hdr + 8 + (lowLatency ? 0 : 8);
+    unsigned kept = 0;
+    bool backpressure = false;
+    uint8_t waiting[nitems(fPeers)][IEEE80211_ADDR_LEN];
+    unsigned waitingCount = 0;
+
+    for (unsigned i = 0; i < count; i++) {
+        mbuf_t m = sky ? nullptr : queue[slot(i)];
+        uint8_t eh[14];
+        const size_t length = lengthAt(i);
+        int err = 0;
+        uint64_t frameRetryAt = now + 1024;
+        bool qos = false;
+        bool group = false;
+        unsigned sent = 1;
+        const uint64_t queuedUs = queuedAt(i);
+        if (now < queuedUs) {
+            frameRetryAt = queuedUs;
+            err = EAGAIN;
+        } else if (now - queuedUs > kDataMaxAgeUs) {
+            err = ETIMEDOUT;
+        } else if (backpressure) {
+            err = EAGAIN;
+        } else if (length < sizeof(eh) || copyAt(i, 0, sizeof(eh), eh)) {
+            err = EINVAL;
+        } else {
+            group = IEEE80211_IS_MULTICAST(eh);
+            // Normal AWDL unicast uses TID 0 so a peer ADDBA can select the
+            // backend's existing aggregation queue; LLW keeps its TID 6.
+            qos = !group && (lowLatency ? ic->ic_awdl_llw_qos : ic->ic_awdl_tx_qos);
+            const size_t overhead = header + (qos ? 2 : 0);
+            bool peerWaiting = false;
+            for (unsigned j = 0; !group && j < waitingCount; j++)
+                peerWaiting |= IEEE80211_ADDR_EQ(waiting[j], eh);
+            if (!group && !peerWaiting &&
+                (!fTxPeerUs || now - fTxPeerUs > kPeerReplaceUs || IEEE80211_ADDR_EQ(&fTxPeer, eh))) {
+                IEEE80211_ADDR_COPY(&fTxPeer, eh);
+                fTxPeerUs = now;
+            }
+            const auto txUs = hostUs();
+            if (overhead + length - sizeof(eh) > sizeof(frame)) {
+                err = EMSGSIZE;
+            } else if (txUs >= fTxEndUs) {
+                backpressure = true;
+                err = EAGAIN;
+            } else if (!group && peerWaiting) {
+                err = EINPROGRESS;
+            } else if ((frameRetryAt = dataTxTime(eh, fTxChan, txUs, fTxEndUs)) != txUs) {
+                fDataTxNotCommon++;
+                err = EAGAIN;
+            } else {
+                memset(frame, 0, overhead);
+                auto *wh = reinterpret_cast<struct ieee80211_frame *>(frame);
+                wh->i_fc[0] = IEEE80211_FC0_VERSION_0 | IEEE80211_FC0_TYPE_DATA |
+                    (qos ? IEEE80211_FC0_SUBTYPE_QOS : IEEE80211_FC0_SUBTYPE_DATA);
+                IEEE80211_ADDR_COPY(wh->i_addr1, eh);
+                IEEE80211_ADDR_COPY(wh->i_addr2, &fMac);
+                IEEE80211_ADDR_COPY(wh->i_addr3, ic->ic_awdl_bssid_valid ? ic->ic_awdl_bssid : kAWDLBssid);
+                const uint16_t sequence = (uint16_t)(((qos && lowLatency) ? fLowLatencySeq : fTxSeq) << 4);
+                wh->i_seq[0] = sequence & 0xff;
+                wh->i_seq[1] = sequence >> 8;
+                if (qos)
+                    frame[hdr] = lowLatency ? 6 : 0;
+                uint8_t *snap = frame + hdr + (qos ? 2 : 0);
+                snap[0] = 0xaa; snap[1] = 0xaa; snap[2] = 0x03;
+                if (lowLatency) {
+                    snap[6] = eh[12]; snap[7] = eh[13];
+                } else {
+                    snap[4] = 0x17; snap[5] = 0xf2; snap[6] = 0x08;
+                    uint8_t *awdl = snap + 8;
+                    awdl[0] = 0x03; awdl[1] = 0x04;
+                    awdl[2] = fDataSeq & 0xff; awdl[3] = fDataSeq >> 8;
+                    awdl[6] = eh[12]; awdl[7] = eh[13];
+                }
+                err = copyAt(i, sizeof(eh), length - sizeof(eh), frame + overhead);
+                const size_t frameLength = overhead + length - sizeof(eh);
+                if (!err && qos && !lowLatency && i + 1 < count && ic->ic_awdl_tx_amsdu_limit) {
+                    const size_t limit = ic->ic_awdl_tx_amsdu_limit(ic, eh);
+                    const unsigned nextIndex = i + 1;
+                    const size_t nextLength = lengthAt(nextIndex);
+                    const size_t outer = hdr + 2;
+                    const size_t firstBody = frameLength - outer;
+                    const size_t firstPadded = (sizeof(eh) + firstBody + 3) & ~size_t(3);
+                    const size_t secondBody = nextLength >= sizeof(eh) ? nextLength - sizeof(eh) + 16 : 0;
+                    const size_t aggregateLength = outer + firstPadded + sizeof(eh) + secondBody;
+                    static uint8_t aggregate[3839]; // work loop only
+                    uint8_t nextEh[sizeof(eh)];
+                    if (secondBody && aggregateLength <= MIN(limit, sizeof(aggregate)) &&
+                        now - queuedAt(nextIndex) <= kDataMaxAgeUs && hostUs() < fTxEndUs &&
+                        !copyAt(nextIndex, 0, sizeof(nextEh), nextEh) && IEEE80211_ADDR_EQ(eh, nextEh)) {
+                        memcpy(aggregate, frame, outer);
+                        aggregate[hdr] |= IEEE80211_QOS_AMSDU;
+                        uint8_t *first = aggregate + outer;
+                        uint8_t *second = first + firstPadded;
+                        memcpy(first, eh, sizeof(eh) - 2);
+                        first[12] = firstBody >> 8;
+                        first[13] = firstBody & 0xff;
+                        memcpy(first + sizeof(eh), snap, firstBody);
+                        memset(first + sizeof(eh) + firstBody, 0, firstPadded - sizeof(eh) - firstBody);
+                        memcpy(second, nextEh, sizeof(nextEh) - 2);
+                        second[12] = secondBody >> 8;
+                        second[13] = secondBody & 0xff;
+                        memcpy(second + sizeof(nextEh), snap, 16);
+                        const uint16_t nextSeq = fDataSeq + 1;
+                        second[sizeof(nextEh) + 10] = nextSeq & 0xff;
+                        second[sizeof(nextEh) + 11] = nextSeq >> 8;
+                        second[sizeof(nextEh) + 14] = nextEh[12];
+                        second[sizeof(nextEh) + 15] = nextEh[13];
+                        if (!copyAt(nextIndex, sizeof(nextEh), nextLength - sizeof(nextEh),
+                            second + sizeof(nextEh) + 16)) {
+                            const int aggregateError = transmit(ic, fTxChan, aggregate, aggregateLength);
+                            if (!aggregateError) {
+                                if (!sky && queue[slot(nextIndex)]) {
+                                    mbuf_freem(queue[slot(nextIndex)]);
+                                    queue[slot(nextIndex)] = nullptr;
+                                }
+                                i++;
+                                sent = 2;
+                                fDataTxAmsdu++;
+                            } else if (aggregateError == EAGAIN || aggregateError == EBUSY ||
+                                aggregateError == ENOBUFS || aggregateError == EINPROGRESS) {
+                                err = aggregateError;
+                            }
+                        }
+                    }
+                }
+                if (!err && sent == 1)
+                    err = transmit(ic, fTxChan, frame, frameLength);
+                frameRetryAt = txUs + 1024;
+                backpressure = err == EAGAIN || err == EBUSY || err == ENOBUFS;
+                if (err == EINPROGRESS && waitingCount < nitems(waiting))
+                    IEEE80211_ADDR_COPY(waiting[waitingCount++], eh);
+                if (backpressure || err == EINPROGRESS)
+                    fDataTxDeferred++;
+            }
+        }
+        if (err == EAGAIN || err == EBUSY || err == ENOBUFS || err == EINPROGRESS) {
+            // Channel mismatches wait for a window boundary. Queue pressure can clear sooner.
+            retryAt = MIN(retryAt, frameRetryAt);
+            const unsigned target = kept++;
+            keepAt(i, target);
+            if (!sky && target != i)
+                queue[slot(i)] = nullptr;
+            continue;
+        }
+        if (err) {
+            if (sky && group && err == ETIMEDOUT)
+                fGroupExpired++;
+            if (!lowLatency)
+                fDataTxErr++;
+            else if (ifp)
+                ifnet_stat_increment_out(ifp, 0, 1, 0);
+        } else {
+            if (qos && lowLatency)
+                fLowLatencySeq++;
+            else
+                fTxSeq++;
+            if (!lowLatency) {
+                fDataSeq += sent;
+                fDataTx += sent;
+                if (fNativePeerCache && !group)
+                    notePeerCacheData(eh, hostUs());
+            }
+            if (ifp)
+                ifnet_stat_increment_out(ifp, sent, 0, 0);
+            if (sky && group) {
+                const unsigned repeats = fDataPlane->txRepeatCount(i);
+                if (repeats)
+                    fGroupRepeated++;
+                else
+                    fGroupInitial++;
+                if (repeats < 3) {
+                    const unsigned target = kept++;
+                    keepAt(i, target);
+                    const uint64_t due = now + 64 * IEEE80211_DUR_TU;
+                    retryAt = MIN(retryAt, due);
+                    fGroupRepeatQueued++;
+                    fGroupRepeatLastDueUs = due;
+                    fDataPlane->txRepeatAfter(target, due);
+                    continue;
+                }
+            }
+        }
+        if (!sky) {
+            queue[slot(i)] = nullptr;
+            mbuf_freem(m);
+        }
+    }
+    if (sky)
+        fDataPlane->txResize(kept);
+    else
+        fLowLatencyDataQCount = kept;
+}
+
+void AirportItlwmAWDLInterface::
+enqueueLowLatencyData(mbuf_t m)
+{
+    if (!m)
+        return;
+    if (fLowLatencyDataQCount >= kLowLatencyQueueLen) {
+#ifdef AIRPORT_WCL
+        auto *llw = fController ? fController->fLLWBsdIf : nullptr;
+        ifnet_t llwIfp = llw ? llw->getIfnet() : nullptr;
+        if (llwIfp)
+            ifnet_stat_increment_out(llwIfp, 0, 1, 0);
+#endif
+        mbuf_freem(m);
+        return;
+    }
+    const auto index = (fLowLatencyDataQHead + fLowLatencyDataQCount) % kLowLatencyQueueLen;
+    const auto now = hostUs();
+    fLowLatencyDataQ[index] = m;
+    fLowLatencyDataQUs[index] = now;
+    fLowLatencyDataQCount++;
+    uint8_t destination[IEEE80211_ADDR_LEN];
+    kickDataTx(now, mbuf_copydata(m, 0, sizeof(destination), destination) ? nullptr : destination);
+}
+
+void AirportItlwmAWDLInterface::
+clearLowLatencyData()
+{
+    while (fLowLatencyDataQCount) {
+        mbuf_freem(fLowLatencyDataQ[fLowLatencyDataQHead]);
+        fLowLatencyDataQ[fLowLatencyDataQHead] = nullptr;
+        fLowLatencyDataQHead = (fLowLatencyDataQHead + 1) % kLowLatencyQueueLen;
+        fLowLatencyDataQCount--;
+    }
+}
+
+bool AirportItlwmAWDLInterface::
+beginDataPlane(const ether_addr &mac)
+{
+    if (!fDataPlane) {
+        fDataPlane = new AirportItlwmAWDLPlane();
+        if (!fDataPlane)
+            return false;
+    }
+    IOWorkLoop *loop = fController ? fController->getWorkLoop() : nullptr;
+    const bool started = fDataPlane->start(this, this, loop, mac.octet);
+    char state[96];
+    if (started)
+        snprintf(state, sizeof(state), "skywalk");
+    else
+        snprintf(state, sizeof(state), "failed: %s",
+                 fDataPlane->reason()[0] ? fDataPlane->reason() : "unavailable");
+    setProperty("AWDLDataPlane", state);
+    setProperty("AWDLDataPlanePoolType", fDataPlane->poolType(), 32);
+    if (!started)
+        AWDL_LOG("skywalk data plane unavailable: %s", fDataPlane->reason());
+    return started;
+}
+
+void AirportItlwmAWDLInterface::
+endDataPlane()
+{
+    if (!fDataPlane)
+        return;
+    fDataPlane->stop();
+    delete fDataPlane;
+    fDataPlane = nullptr;
+}
+
+bool AirportItlwmAWDLInterface::
+dataPlaneActive() const
+{
+    return fDataPlane && fDataPlane->active();
+}
+
+void AirportItlwmAWDLInterface::
+publishDataState()
+{
+    setProperty("AWDLDataRx", fDataRx, 64);
+    setProperty("AWDLDataRxUnicast", fDataRxUnicast, 64);
+    setProperty("AWDLDataRxBad", fDataRxBad, 64);
+    setProperty("AWDLDataRxAmsdu", fDataRxAmsdu, 64);
+    setProperty("AWDLDataRxNoBuf", fDataRxNoBuf, 64);
+    setProperty("AWDLDataRxSkywalkRejected", fDataPlane ? fDataPlane->rxBad() : 0, 64);
+    setProperty("AWDLNdSeeded", fNdSeeded, 32);
+    setProperty("AWDLNdSeedSkipped", fNdSeedSkipped, 32);
+    setProperty("AWDLNdSeedFailed", fNdSeedFailed, 32);
+    for (unsigned int i = 0; i < kRxIpRecords; i++) {
+        const RxIpRecord *r = &fRxIp[i];
+        uint32_t sequence = __atomic_load_n(&r->sequence, __ATOMIC_ACQUIRE);
+        if (!sequence)
+            continue;
+        char key[24], value[256];
+        char dns[64] = {};
+        if (r->dnsQr) {
+            const uint8_t *dst = r->ip6Dst;
+            snprintf(dns, sizeof(dns), " ip6dst=%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x qr=%s",
+                dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
+                dst[8], dst[9], dst[10], dst[11], dst[12], dst[13], dst[14], dst[15],
+                r->dnsQr == 2 ? "response" : "query");
+        }
+        snprintf(key, sizeof(key), "AWDLRxIp%02u", i);
+        snprintf(value, sizeof(value),
+                 "seq=%u uptime_us=%llu dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x eth=%04x len=%u nh=%u icmp=%u tcpflags=0x%02x sport=%u dport=%u%s",
+                 sequence, (unsigned long long)r->us, r->dst[0], r->dst[1], r->dst[2], r->dst[3], r->dst[4], r->dst[5],
+                 r->src[0], r->src[1], r->src[2], r->src[3], r->src[4], r->src[5], r->ethType, r->len, r->nextHeader,
+                 r->type, r->flags, r->srcPort, r->dstPort, dns);
+        setProperty(key, value);
+    }
+    setProperty("AWDLRxIpFrames", __atomic_load_n(&fRxIpCount, __ATOMIC_ACQUIRE), 32);
+    setProperty("AWDLRxGroupData", fRxGroupData, 32);
+    setProperty("AWDLRxGroupUdp5353", fRxGroupUdp5353, 32);
+    setProperty("AWDLDataRxLastLen", fDataRxLastLen, 32);
+    setProperty("AWDLDataRxLastType", fDataRxLastType, 32);
+    setProperty("AWDLDataTx", fDataTx, 64);
+    setProperty("AWDLDataTxUnicast", fDataTxUnicast, 64);
+    setProperty("AWDLDataTxQueued", fDataPlane ? fDataPlane->txQueued() : 0, 64);
+    setProperty("AWDLDataTxDropFull", fDataPlane ? fDataPlane->txDropFull() : 0, 64);
+    setProperty("AWDLDataTxDeferred", fDataTxDeferred, 64);
+    setProperty("AWDLDataTxErr", fDataTxErr, 64);
+    setProperty("AWDLDataTxPending", dataPlaneActive() ? fDataPlane->txCount() : 0, 32);
+    setProperty("AWDLDataTxAmsdu", fDataTxAmsdu, 64);
+    setProperty("AWDLDataTxNotCommon", fDataTxNotCommon, 64);
+    setProperty("AWDLDataTxHeard", fDataTxHeard, 64);
+    setProperty("AWDLGroupInitial", fGroupInitial, 64);
+    setProperty("AWDLGroupRepeated", fGroupRepeated, 64);
+    setProperty("AWDLGroupRepeatQueued", fGroupRepeatQueued, 64);
+    setProperty("AWDLGroupExpired", fGroupExpired, 64);
+    setProperty("AWDLGroupRepeatLastDueUs", fGroupRepeatLastDueUs, 64);
+    setProperty("AWDLListenOwn", fListenOwn, 64);
+    setProperty("AWDLListenPeerSlots", fListenPeerSlots, 64);
+}
+
+void AirportItlwmAWDLInterface::
+publishTxState()
+{
+    setProperty("AWDLTxPSF", fTxPSF, 64);
+    setProperty("AWDLTxMI", fTxMI, 64);
+    setProperty("AWDLTxMIFirst", fTxMIFirst, 64);
+    setProperty("AWDLTxRefused", fTxRefused, 64);
+    setProperty("AWDLTxSkipMode", fTxSkipMode, 64);
+    setProperty("AWDLTxLastErr", fTxLastErr, 32);
+    setProperty("AWDLTxLastLen", fTxLastLen, 32);
+    ieee80211com *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    if (!ic)
+        return;
+    setProperty("AWDLTxFwSent", ic->ic_awdl_tx_sent, 32);
+    setProperty("AWDLTxFwBusy", ic->ic_awdl_tx_busy, 32);
+    setProperty("AWDLTxFwErr", ic->ic_awdl_tx_err, 32);
+    setProperty("AWDLTxFwOk", ic->ic_awdl_tx_ok, 32);
+    setProperty("AWDLTxFwFail", ic->ic_awdl_tx_fail, 32);
+    setProperty("AWDLTxUcData", ic->ic_awdl_tx_uc_data, 32);
+    setProperty("AWDLTxFwLastStatus", ic->ic_awdl_tx_last_status, 32);
+    setProperty("AWDLRxUcAction", ic->ic_awdl_rx_uc_action, 32);
+    setProperty("AWDLRxUcData", ic->ic_awdl_rx_uc_data, 32);
+    setProperty("AWDLRxUcOther", ic->ic_awdl_rx_uc_other, 32);
+    setProperty("AWDLRxUcLastChannel", ic->ic_awdl_rx_uc_last_chan, 32);
+    setProperty("AWDLRxUcChan6", ic->ic_awdl_rx_uc_by_chan[0], 32);
+    setProperty("AWDLRxUcChan44", ic->ic_awdl_rx_uc_by_chan[1], 32);
+    setProperty("AWDLRxUcChan149", ic->ic_awdl_rx_uc_by_chan[2], 32);
+    setProperty("AWDLRxUcChanOther", ic->ic_awdl_rx_uc_by_chan[3], 32);
+    setProperty("AWDLBaAccept", ic->ic_awdl_ba_accept ? true : false);
+    // Recent frames submitted to the firmware, including the AW sequence and channel.
+    for (unsigned int i = 0; i < IEEE80211_AWDL_TX_RECORDS; i++) {
+        const struct ieee80211_awdl_tx_record *record = &ic->ic_awdl_tx_records[i];
+        uint32_t sequence = __atomic_load_n(&record->sequence, __ATOMIC_ACQUIRE);
+        if (!sequence)
+            continue;
+        char key[32], value[8 + 2 * IEEE80211_AWDL_TX_RECORD_BYTES + 192];
+        char hex[2 * IEEE80211_AWDL_TX_RECORD_BYTES + 1];
+        for (unsigned int b = 0; b < record->saved; b++)
+            snprintf(hex + 2 * b, 3, "%02x", record->frame[b]);
+        hex[2 * record->saved] = 0;
+        uint64_t nanos;
+        absolutetime_to_nanoseconds(record->rx_uptime, &nanos);
+        snprintf(key, sizeof(key), "AWDLTxFrame%02u", i);
+        snprintf(value, sizeof(value),
+                 "seq=%u token=%u uptime_us=%llu chan=%u qid=%u sta=%u tid=%u phy=%u rate=0x%x len=%u frame=%s",
+                 sequence, record->token, nanos / 1000, record->chan, record->qid,
+                 record->sta_id, record->tid, record->phy_id, record->rate, record->len, hex);
+        setProperty(key, value);
+    }
+    setProperty("AWDLTxFrames", __atomic_load_n(&ic->ic_awdl_tx_record_count, __ATOMIC_ACQUIRE), 32);
+    setProperty("AWDLTxSubmissions", __atomic_load_n(&ic->ic_awdl_tx_submit_count, __ATOMIC_ACQUIRE), 32);
+    setProperty("AWDLTxCompletions", __atomic_load_n(&ic->ic_awdl_tx_completion_count, __ATOMIC_ACQUIRE), 32);
+    setProperty("AWDLTxCompletionFails",
+        __atomic_load_n(&ic->ic_awdl_tx_completion_fail_count, __ATOMIC_ACQUIRE), 32);
+    setProperty("AWDLTxCompletionMismatches",
+        __atomic_load_n(&ic->ic_awdl_tx_completion_mismatch_count, __ATOMIC_ACQUIRE), 32);
+    setProperty("AWDLTxCompletionUnattributed",
+        __atomic_load_n(&ic->ic_awdl_tx_completion_unattributed_count, __ATOMIC_ACQUIRE), 32);
+    for (unsigned int i = 0; i < IEEE80211_AWDL_TX_COMPLETIONS; i++) {
+        const struct ieee80211_awdl_tx_completion *record = &ic->ic_awdl_tx_completions[i];
+        uint32_t sequence = __atomic_load_n(&record->sequence, __ATOMIC_ACQUIRE);
+        if (!sequence)
+            continue;
+        char key[32], value[512];
+        snprintf(key, sizeof(key), "AWDLTxCompletion%02u", i);
+        snprintf(value, sizeof(value),
+            "seq=%u token=%u gen=%d/%d qid=%u slot=%d freed=%u hdr=%u status=0x%x acked=%u "
+            "sta=%u/%u tid=%u/%u seqctl=%u bytes=%u frame_count=%u retry=%u rts=%u rate=0x%x/0x%x "
+            "tlc=0x%x phy=%u chan=%u fc=%02x/%02x dst=%02x:%02x:%02x:%02x:%02x:%02x "
+            "src=%02x:%02x:%02x:%02x:%02x:%02x queued_us=%llu done_us=%llu",
+            sequence, record->token, record->generation, record->completion_generation, record->qid,
+            record->status_slot == 0xffff ? -1 : int(record->status_slot),
+            record->freed, unsigned(record->status_slot == 0xffff ? 0xff : record->status_slot),
+            record->status, record->acked, record->expected_sta, record->reported_sta,
+            record->expected_tid, record->reported_tid, record->seq, record->byte_count,
+            record->frame_count, record->failure_frame, record->failure_rts,
+            record->cmd_rate, record->initial_rate, record->tlc_info, record->phy_id,
+            record->channel, record->frame_type, record->frame_control1,
+            record->addr1[0], record->addr1[1], record->addr1[2], record->addr1[3],
+            record->addr1[4], record->addr1[5], record->addr2[0], record->addr2[1],
+            record->addr2[2], record->addr2[3], record->addr2[4], record->addr2[5],
+            (unsigned long long)record->queued_us, (unsigned long long)record->done_us);
+        setProperty(key, value);
+    }
+    for (unsigned int i = 0; i < IEEE80211_AWDL_LISTEN_RECORDS; i++) {
+        const struct ieee80211_awdl_listen_record *record = &ic->ic_awdl_listen_records[i];
+        uint32_t sequence = __atomic_load_n(&record->sequence, __ATOMIC_ACQUIRE);
+        if (!sequence)
+            continue;
+        char key[32], value[160];
+        uint64_t nanos;
+        absolutetime_to_nanoseconds(record->rx_uptime, &nanos);
+        snprintf(key, sizeof(key), "AWDLListenEvent%02u", i);
+        snprintf(value, sizeof(value),
+                 "seq=%u uptime_us=%llu event=%u chan=%u home=%u width=%u err=%d stage=%u",
+                 sequence, nanos / 1000, record->event, record->chan, record->home_chan, record->width,
+                 record->err, record->stage);
+        setProperty(key, value);
+    }
+    setProperty("AWDLListenEvents", __atomic_load_n(&ic->ic_awdl_listen_record_count, __ATOMIC_ACQUIRE), 32);
+    // The last unicast frames with the reason each did or did not go, and the peer station's bring-up.
+    for (unsigned int i = 0; i < IEEE80211_AWDL_UC_RECORDS; i++) {
+        const struct ieee80211_awdl_uc_record *record = &ic->ic_awdl_uc_records[i];
+        uint32_t sequence = __atomic_load_n(&record->sequence, __ATOMIC_ACQUIRE);
+        if (!sequence)
+            continue;
+        char key[32], value[8 + 2 * IEEE80211_AWDL_UC_RECORD_BYTES + 96];
+        char hex[2 * IEEE80211_AWDL_UC_RECORD_BYTES + 1];
+        for (unsigned int b = 0; b < record->saved; b++)
+            snprintf(hex + 2 * b, 3, "%02x", record->frame[b]);
+        hex[2 * record->saved] = 0;
+        uint64_t nanos;
+        absolutetime_to_nanoseconds(record->rx_uptime, &nanos);
+        snprintf(key, sizeof(key), "AWDLUcFrame%02u", i);
+        snprintf(value, sizeof(value), "seq=%u uptime_us=%llu result=%u chan=%u qid=%u len=%u frame=%s",
+                 sequence, nanos / 1000, record->result, record->chan, record->qid, record->len, hex);
+        setProperty(key, value);
+    }
+    setProperty("AWDLUcFrames", __atomic_load_n(&ic->ic_awdl_uc_record_count, __ATOMIC_ACQUIRE), 32);
+    for (unsigned int i = 0; i < IEEE80211_AWDL_PEER_RECORDS; i++) {
+        const struct ieee80211_awdl_peer_record *record = &ic->ic_awdl_peer_records[i];
+        uint32_t sequence = __atomic_load_n(&record->sequence, __ATOMIC_ACQUIRE);
+        if (!sequence)
+            continue;
+        char key[32], value[160];
+        uint64_t nanos;
+        absolutetime_to_nanoseconds(record->rx_uptime, &nanos);
+        snprintf(key, sizeof(key), "AWDLPeerEvent%02u", i);
+        snprintf(value, sizeof(value), "seq=%u uptime_us=%llu event=%u addr=%02x:%02x:%02x:%02x:%02x:%02x err=%d",
+                 sequence, nanos / 1000, record->event, record->addr[0], record->addr[1], record->addr[2],
+                 record->addr[3], record->addr[4], record->addr[5], record->err);
+        setProperty(key, value);
+    }
+    setProperty("AWDLPeerEvents", __atomic_load_n(&ic->ic_awdl_peer_record_count, __ATOMIC_ACQUIRE), 32);
+    {
+        char ls[96];
+        snprintf(ls, sizeof(ls), "chan=%u tries=%u failStage=%u failCode=%d", ic->ic_awdl_listener_chan,
+            ic->ic_awdl_listener_tries, ic->ic_awdl_listener_stage, ic->ic_awdl_listener_code);
+        setProperty("AWDLListener", ls);
+        snprintf(ls, sizeof(ls), "station=%u 149:0x%02x 44:0x%02x 6:0x%02x", ic->ic_awdl_listener_station,
+            ic->ic_awdl_listener_why[0], ic->ic_awdl_listener_why[1], ic->ic_awdl_listener_why[2]);
+        setProperty("AWDLListenerPick", ls);
+        char dump[640] = {};
+        if (ic->ic_awdl_dump)
+            ic->ic_awdl_dump(ic, dump, sizeof(dump));
+        setProperty("AWDLQueues", dump);
+        char hist[900];
+        size_t used = 0;
+        hist[0] = 0;
+        for (unsigned i = 0; i < nitems(ic->ic_awdl_notif_code) && used + 24 < sizeof(hist); i++)
+            if (ic->ic_awdl_notif_count[i])
+                used += snprintf(hist + used, sizeof(hist) - used, "%u/%u:%u ", ic->ic_awdl_notif_code[i] >> 8,
+                    ic->ic_awdl_notif_code[i] & 0xff, ic->ic_awdl_notif_count[i]);
+        setProperty("AWDLNotifs", hist);
+    }
+    setProperty("AWDLBaReq", ic->ic_awdl_ba_req, 32);
+    setProperty("AWDLBaRespSent", ic->ic_awdl_ba_resp_sent, 32);
+    setProperty("AWDLBaRespErr", ic->ic_awdl_ba_resp_err, 32);
+    setProperty("AWDLFwUcMgmt", ic->ic_awdl_fw_uc_mgmt, 32);
+    setProperty("AWDLFwUcData", ic->ic_awdl_fw_uc_data, 32);
+    setProperty("AWDLFwUcBadCrc", ic->ic_awdl_fw_uc_badcrc, 32);
+    {
+        char mc[160];
+        snprintf(mc, sizeof(mc), "v0:%u/%u v1:%u/%u v2:%u/%u v3:%u/%u",
+            ic->ic_awdl_fw_mc_awdl[0], ic->ic_awdl_fw_mc_mgmt[0], ic->ic_awdl_fw_mc_awdl[1], ic->ic_awdl_fw_mc_mgmt[1],
+            ic->ic_awdl_fw_mc_awdl[2], ic->ic_awdl_fw_mc_mgmt[2], ic->ic_awdl_fw_mc_awdl[3], ic->ic_awdl_fw_mc_mgmt[3]);
+        setProperty("AWDLFwMcAwdlOverMgmt", mc);
+        snprintf(mc, sizeof(mc), "v1:%u v2:%u v3:%u", ic->ic_awdl_mc_variant_roc[1], ic->ic_awdl_mc_variant_roc[2], ic->ic_awdl_mc_variant_roc[3]);
+        setProperty("AWDLMcVariantListens", mc);
+    }
+    setProperty("AWDLFwUcDropDecrypt", ic->ic_awdl_fw_uc_drop_decrypt, 32);
+    setProperty("AWDLFwUcLastChannel", ic->ic_awdl_fw_uc_last_chan, 32);
+    setProperty("AWDLFwUcLastFc", ic->ic_awdl_fw_uc_last_fc, 32);
+    setProperty("AWDLFwForeignData", ic->ic_awdl_fw_foreign_data, 32);
+    setProperty("AWDLPromisc", ic->ic_awdl_want_data ? true : false);
+    setProperty("AWDLPromiscChanges", ic->ic_awdl_promisc_changes, 32);
+    // Which net80211 drop path feeds the station's input errors.
+    char st[256];
+    snprintf(st, sizeof(st), "ccmp_dec %u unenc %u wepfail %u wrongdir %u wrongbss %u tooshort %u notassoc %u dup %u decap %u ctl %u",
+             ic->ic_stats.is_ccmp_dec_errs, ic->ic_stats.is_rx_unencrypted, ic->ic_stats.is_rx_wepfail,
+             ic->ic_stats.is_rx_wrongdir, ic->ic_stats.is_rx_wrongbss, ic->ic_stats.is_rx_tooshort,
+             ic->ic_stats.is_rx_notassoc, ic->ic_stats.is_rx_dup, ic->ic_stats.is_rx_decap, ic->ic_stats.is_rx_ctl);
+    setProperty("NetRxDropStats", st);
+    setProperty("AWDLP2PAddrChanges", ic->ic_awdl_p2p_addr_changes, 32);
+    if (ic->ic_awdl_rx_uc_action + ic->ic_awdl_rx_uc_data + ic->ic_awdl_rx_uc_other) {
+        char src[24];
+        snprintf(src, sizeof(src), "%s", ether_sprintf(ic->ic_awdl_rx_uc_last_src));
+        setProperty("AWDLRxUcLastSrc", src);
+    }
+    char me[24];
+    snprintf(me, sizeof(me), "%s", ether_sprintf(ic->ic_awdl_addr));
+    setProperty("AWDLRadioAddr", me);
+    if (ic->ic_awdl_bssid_valid) {
+        char bs[24];
+        snprintf(bs, sizeof(bs), "%s", ether_sprintf(ic->ic_awdl_bssid));
+        setProperty("AWDLRadioBssid", bs);
+    }
+}
+
+void AirportItlwmAWDLInterface::
+publishSyncState()
+{
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%s", ether_sprintf(fSyncMaster.octet));
+    setProperty("AWDLSyncMaster", buf);
+    setProperty("AWDLSyncMode", fSyncMode, 32);
+    setProperty("AWDLAWRunning", fAWRunning);
+    setProperty("AWDLAWStarts", fAWStarts, 64);
+    setProperty("AWDLAWSeq", fLastSeq, 32);
+    setProperty("AWDLSyncUpdates", fSyncUpdates, 64);
+    setProperty("AWDLSyncErrUs",
+        (uint64_t)(fLastSyncErrUs < 0 ? -fLastSyncErrUs : fLastSyncErrUs), 32);
+    setProperty("AWDLPresenceMode", presenceMode(), 32);
+}
+
+#pragma mark - creation, mirrors AppleBCMWLANCore::createProxInterface
+
+#ifdef AIRPORT_WCL
+IOReturn AirportItlwmSkywalkInterface::
+setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *data)
+{
+    AirportItlwm *controller = OSDynamicCast(AirportItlwm, getController());
+    if (!controller || !data)
+        return kIOReturnBadArgument;
+    return controller->createAWDLInterface(data);
+}
+
+IOReturn AirportItlwm::
+createAWDLInterface(apple80211_virt_if_create_data *data)
+{
+    XYLog("AWDL %s: role %u enabled %d\n", __FUNCTION__, data->role, fAWDLEnabled);
+    if (!fAWDLEnabled || data->role != kAirportItlwmRoleAWDL)
+        return kIOReturnUnsupported;
+    if (fAWDLIf) {
+        strlcpy((char *)data->bsd_name, fAWDLIf->getBSDName() ?: "awdl0", sizeof(data->bsd_name));
+        return kIOReturnSuccess;
+    }
+
+    ether_addr mac;
+    memcpy(mac.octet, data->mac, sizeof(mac.octet));
+    AirportItlwmAWDLInterface *awdl = AirportItlwmAWDLInterface::withController(this, &mac);
+    if (!awdl)
+        return kIOReturnNoMemory;
+    if (!awdl->attach(this)) {
+        XYLogE("AWDL %s: attach failed\n", __FUNCTION__);
+        awdl->release();
+        return kIOReturnError;
+    }
+
+    // Same registration sequence the station interface uses in start().
+    IOSkywalkEthernetInterface::RegistrationInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!awdl->initRegistrationInfo(&info, 1, sizeof(info))) {
+        XYLogE("AWDL %s: initRegistrationInfo failed\n", __FUNCTION__);
+        awdl->detach(this);
+        awdl->release();
+        return kIOReturnError;
+    }
+    awdl->mExpansionData->fRegistrationInfo = (IOSkywalkNetworkInterface::RegistrationInfo *)IOMalloc(sizeof(IOSkywalkNetworkInterface::RegistrationInfo));
+    awdl->mExpansionData2->fRegistrationInfo = (IOSkywalkEthernetInterface::RegistrationInfo *)IOMalloc(sizeof(IOSkywalkEthernetInterface::RegistrationInfo));
+    if (!awdl->mExpansionData->fRegistrationInfo || !awdl->mExpansionData2->fRegistrationInfo) {
+        awdl->detach(this);
+        awdl->release();
+        return kIOReturnNoMemory;
+    }
+    memcpy(awdl->mExpansionData->fRegistrationInfo, &info, sizeof(info));
+    fAWDLNetInfo = awdl->mExpansionData->fRegistrationInfo;
+    fAWDLEthInfo = awdl->mExpansionData2->fRegistrationInfo;
+    memcpy(awdl->mExpansionData2->fRegistrationInfo, &info, sizeof(info));
+    if (!awdl->start(this)) {
+        XYLogE("AWDL %s: start failed\n", __FUNCTION__);
+        awdl->detach(this);
+        awdl->release();
+        return kIOReturnError;
+    }
+    fAWDLIf = awdl;
+
+    if (!awDataAllowed() || !awdl->beginDataPlane(mac)) {
+        XYLogE("AWDL %s: Skywalk registration failed\n", __FUNCTION__);
+        destroyAWDLInterface();
+        return kIOReturnError;
+    }
+    strlcpy((char *)data->bsd_name, "awdl0", sizeof(data->bsd_name));
+    XYLog("AWDL %s: created %s (skywalk)\n", __FUNCTION__, data->bsd_name);
+    return kIOReturnSuccess;
+}
+
+#endif
+
+IOReturn AirportItlwm::
+setAWDLLinkGated(OSObject *owner, void *arg0, void *, void *, void *)
+{
+    AirportItlwm *that = OSDynamicCast(AirportItlwm, owner);
+    if (!that || !that->fAWDLIf)
+        return kIOReturnNotReady;
+    // Same call as AppleBCMWLANProximityInterface::bringupLink.
+    that->fAWDLIf->setLinkState(arg0 ? kIO80211NetworkLinkUp : kIO80211NetworkLinkDown, 1);
+    if (!arg0)
+        that->fAWDLIf->clearNeighborSeeds();
+    if (that->fAWDLIf->dataPlaneActive())
+        that->fAWDLIf->dataPlane()->setLink(arg0 != nullptr);
+    return kIOReturnSuccess;
+}
+
+// XYLogE is kprintf, which the unified log does not carry: a tester's capture never shows it. The outcome of the llw0 create
+// goes to the I/O Registry (AWDLLlwStatus) and, for a failure, to IOLog as well.
+#define AWDL_LLW_FAILED(step) do { \
+    XYLogE("AWDL llw0: create failed at step " #step "\n"); \
+    IOLog("itlwm: AWDL llw0: create failed at step " #step "\n"); \
+    setProperty("AWDLLlwStatus", "failed at step " #step); \
+} while (0)
+
+#ifdef AIRPORT_WCL
+IOReturn AirportItlwm::
+createLowLatencyInterface(char *bsdName)
+{
+    if (!bsdName || !fAWDLEnabled || !fAWDLIf)
+        return kIOReturnNotReady;
+    if (!fHalService->get80211Controller()->ic_awdl_llw_tx)
+        return kIOReturnUnsupported;
+    if (fLLWBsdIf)
+        return completeLowLatencyInterface(bsdName);
+    if (fLLWIf)
+        return kIOReturnBusy;
+
+    // IO80211SkywalkInterface::getSelfMacAddr() returns the six bytes by value (in RAX), not a pointer to them. The
+    // header declared a pointer, so this copy dereferenced the address itself: a general protection fault in
+    // wifip2pd's request on every boot with -itlawdl, on every card (the RSI of all seven reported panics, read as a
+    // little-endian value, is a locally administered MAC with two zero bytes above it). The address is ours anyway.
+    fAWDLIf->copyAddress(fLLWMac);
+    static const uint8_t zeroMac[sizeof(fLLWMac)] = {};
+    if (!memcmp(&fLLWMac, zeroMac, sizeof(fLLWMac)))
+        return kIOReturnNotReady;
+    ether_addr *parentMac = &fLLWMac;
+
+    auto *llw = new AirportItlwmLowLatencyInterface;
+    if (!llw)
+        return kIOReturnNoMemory;
+    llw->setParentAddress(*parentMac);
+    if (!llw->init(this)) {
+        llw->release();
+        return kIOReturnError;
+    }
+    fLLWIf = llw;
+    fLLWAttached = false;
+    fLLWStarted = false;
+    llw->setInterfaceRole(kAirportItlwmLowLatencyRole);
+    llw->setInterfaceId(kAirportItlwmLowLatencyInterfaceId);
+    awdlSetLowLatencyEnabled(llw, true);
+    awdlSetParentInterface(llw, fAWDLIf);
+    awdlSetCompanionLowLatencySkywalkInterface(fAWDLIf, llw);
+    awdlSetCompanionInterfaceId(llw, awdlGetInterfaceId(fAWDLIf));
+    if (!llw->attach(this)) {
+        AWDL_LLW_FAILED(1);
+        destroyLowLatencyInterface();
+        return kIOReturnError;
+    }
+    fLLWAttached = true;
+
+    IOSkywalkEthernetInterface::RegistrationInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!llw->initRegistrationInfo(&info, 1, sizeof(info))) {
+        AWDL_LLW_FAILED(2);
+        destroyLowLatencyInterface();
+        return kIOReturnError;
+    }
+
+    // Match Tahoe's role-2 RegistrationInfo fields for AppleBCMWLANLowLatencyInterface.
+    auto put32 = [](uint8_t *dst, uint32_t value) { memcpy(dst, &value, sizeof(value)); };
+    const uint64_t registrationFlags = 0x8000000080ULL;
+    const uint16_t txHeadroom = 64;
+    const uint32_t lowLatencyFlags = 4;
+    const char *prefix = "llw";
+    put32(info.bytes + 0x0c, 3);
+    put32(info.bytes + 0x14, kAirportItlwmLowLatencyRole);
+    memcpy(info.bytes + 0x24, &registrationFlags, sizeof(registrationFlags));
+    memcpy(info.bytes + 0x30, &prefix, sizeof(prefix));
+    put32(info.bytes + 0x38, 0);
+    memcpy(info.bytes + 0x3c, &txHeadroom, sizeof(txHeadroom));
+    put32(info.bytes + 0x40, 0);
+    memcpy(info.bytes + 0x108, fLLWMac.octet, 4);
+    memcpy(info.bytes + 0x10c, fLLWMac.octet + 4, 2);
+    put32(info.bytes + 0x120, lowLatencyFlags);
+
+    auto *networkInfo = (IOSkywalkNetworkInterface::RegistrationInfo *)IOMalloc(
+        sizeof(IOSkywalkNetworkInterface::RegistrationInfo));
+    auto *ethernetInfo = (IOSkywalkEthernetInterface::RegistrationInfo *)IOMalloc(
+        sizeof(IOSkywalkEthernetInterface::RegistrationInfo));
+    if (!networkInfo || !ethernetInfo) {
+        if (networkInfo) IOFree(networkInfo, sizeof(*networkInfo));
+        if (ethernetInfo) IOFree(ethernetInfo, sizeof(*ethernetInfo));
+        AWDL_LLW_FAILED(3);
+        destroyLowLatencyInterface();
+        return kIOReturnNoMemory;
+    }
+    memcpy(networkInfo, &info, sizeof(info));
+    memcpy(ethernetInfo, &info, sizeof(info));
+    llw->mExpansionData->fRegistrationInfo = networkInfo;
+    llw->mExpansionData2->fRegistrationInfo = ethernetInfo;
+    fLLWNetInfo = networkInfo;
+    fLLWEthInfo = ethernetInfo;
+    llw->deferBSDAttach(true);
+    if (!llw->start(this)) {
+        AWDL_LLW_FAILED(4);
+        destroyLowLatencyInterface();
+        return kIOReturnError;
+    }
+    fLLWStarted = true;
+
+    IONetworkInterface *bsd = nullptr;
+    fCreatingLLW = true;
+    bool ok = IONetworkController::attachInterface(&bsd, false);
+    fCreatingLLW = false;
+    if (!ok || !bsd) {
+        if (bsd) {
+            detachInterface(bsd, true);
+            bsd->release();
+        }
+        AWDL_LLW_FAILED(5);
+        destroyLowLatencyInterface();
+        return kIOReturnError;
+    }
+    fLLWBsdIf = OSDynamicCast(AirportItlwmLowLatencyEthernetInterface, bsd);
+    if (!fLLWBsdIf) {
+        detachInterface(bsd, true);
+        bsd->release();
+        AWDL_LLW_FAILED(6);
+        destroyLowLatencyInterface();
+        return kIOReturnError;
+    }
+    setProperty("AWDLLlwStatus", "registering");
+    bsd->registerService(kIOServiceAsynchronous);
+    return completeLowLatencyInterface(bsdName);
+}
+
+IOReturn AirportItlwm::
+completeLowLatencyInterface(char *bsdName)
+{
+    auto *bsd = fLLWBsdIf;
+    bsd->retain();
+    if (!bsd->bsdRegistrationComplete()) {
+        // BSD attach needs this same gate for prepareBSDInterface().
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(1000, kMillisecondScale, reinterpret_cast<uint64_t *>(&deadline));
+        while (fLLWBsdIf == bsd && !bsd->bsdRegistrationComplete()) {
+            if (_fCommandGate->commandSleep(bsd, deadline, THREAD_INTERRUPTIBLE) != THREAD_AWAKENED)
+                break;
+        }
+    }
+    const bool current = fLLWBsdIf == bsd;
+    const bool complete = bsd->bsdRegistrationComplete();
+    const IOReturn result = complete ? bsd->bsdRegistrationResult() : kIOReturnNotReady;
+    bsd->release();
+    if (!current)
+        return kIOReturnNotReady;
+    if (!complete)
+        return kIOReturnNotReady;
+    ifnet_t ifp = bsd->getIfnet();
+    if (result != kIOReturnSuccess || !ifp) {
+        AWDL_LLW_FAILED(7);
+        destroyLowLatencyInterface();
+        return result != kIOReturnSuccess ? result : kIOReturnError;
+    }
+
+    const bool llwUp = fHalService->get80211Controller()->ic_state == IEEE80211_S_RUN &&
+        (ifnet_flags(ifp) & IFF_UP);
+    bsd->setLinkState(llwUp ? kIO80211NetworkLinkUp : kIO80211NetworkLinkDown);
+    fLLWIf->setRunningState(llwUp);
+    fLLWIf->reportLinkStatus(llwUp ? 3 : 1, llwUp ? 0x80 : 0);
+    snprintf(bsdName, 16, "%s%u", ifnet_name(ifp), ifnet_unit(ifp));
+    XYLog("AWDL companion created %s role %u id %u\n", bsdName,
+          kAirportItlwmLowLatencyRole, kAirportItlwmLowLatencyInterfaceId);
+    setProperty("AWDLLlwStatus", "created");
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwm::
+destroyLowLatencyInterface()
+{
+    if (!fLLWIf && !fLLWBsdIf)
+        return kIOReturnNotFound;
+    if (fAWDLIf) {
+        awdlSetCompanionLowLatencySkywalkInterface(fAWDLIf, nullptr);
+        fAWDLIf->clearLowLatencyData();
+    }
+    if (fLLWIf)
+        awdlSetParentInterface(fLLWIf, nullptr);
+    if (fLLWBsdIf) {
+        auto *bsd = fLLWBsdIf;
+        fLLWBsdIf = nullptr;
+        if (_fCommandGate)
+            _fCommandGate->commandWakeup(bsd);
+        detachInterface(bsd, true);
+        bsd->release();
+    }
+    if (fLLWIf) {
+        takeOutOwnRegistrationInfo(fLLWIf, fLLWIf, fLLWNetInfo, fLLWEthInfo);
+        if (fLLWStarted)
+            fLLWIf->stop(this);
+        if (fLLWAttached)
+            fLLWIf->detach(this);
+        fLLWIf->release();
+        fLLWIf = nullptr;
+    }
+    freeOwnRegistrationInfo(fLLWNetInfo, fLLWEthInfo);
+    fLLWStarted = false;
+    fLLWAttached = false;
+    memset(&fLLWMac, 0, sizeof(fLLWMac));
+    return kIOReturnSuccess;
+}
+
+#endif
+
+void AirportItlwm::
+destroyAWDLInterface()
+{
+#ifdef AIRPORT_WCL
+    destroyLowLatencyInterface();
+#endif
+    if (fAWDLIf) {
+        fAWDLIf->endDataPlane();
+        fAWDLIf->teardownAW();
+        takeOutOwnRegistrationInfo(fAWDLIf, fAWDLIf, fAWDLNetInfo, fAWDLEthInfo);
+        fAWDLIf->stop(this);
+        fAWDLIf->detach(this);
+        fAWDLIf->release();
+        fAWDLIf = nullptr;
+    }
+    freeOwnRegistrationInfo(fAWDLNetInfo, fAWDLEthInfo);
+}
+
+// Log a setter that is accepted but not acted on yet.
+#define AWDL_SET_STUB(NAME, TYPE)                       \
+IOReturn AirportItlwmAWDLInterface::set##NAME(TYPE *d)  \
+{                                                       \
+    fCallCount++;                                       \
+    AWDL_LOG("%p", d);                                  \
+    return kIOReturnSuccess;                            \
+}
+
+// Getter without a known layout: tell the caller we have nothing.
+#define AWDL_GET_STUB(NAME, TYPE)                       \
+IOReturn AirportItlwmAWDLInterface::get##NAME(TYPE *d)  \
+{                                                       \
+    AWDL_LOG("unsupported");                            \
+    return kIOReturnUnsupported;                        \
+}
+
+bool AirportItlwmAWDLInterface::
+start(IOService *provider)
+{
+    if (!IO80211AWDLProtocol::start(provider))
+        return false;
+#ifndef AIRPORT_WCL
+    // Sonoma starts the virtual interface returned by createVirtualInterface.
+    if (fController && !fDataPlane && !beginDataPlane(fMac)) {
+        IO80211AWDLProtocol::stop(provider);
+        return false;
+    }
+#endif
+    return true;
+}
+
+void AirportItlwmAWDLInterface::
+stop(IOService *provider)
+{
+#ifndef AIRPORT_WCL
+    endDataPlane();
+#endif
+    IO80211AWDLProtocol::stop(provider);
+}
+
+AirportItlwmAWDLInterface *AirportItlwmAWDLInterface::
+withController(AirportItlwm *controller, ether_addr *mac)
+{
+    AirportItlwmAWDLInterface *ifp = new AirportItlwmAWDLInterface;
+    if (!ifp)
+        return nullptr;
+    if (!ifp->init(controller, mac, kAirportItlwmRoleAWDL, "awdl")) {
+        ifp->release();
+        return nullptr;
+    }
+    ifp->fController = controller;
+    // Runs on the controller work loop, like the rx path and the ioctls, so the
+    // timeline state needs no extra locking.
+    if (!awTimelineAllowed())
+        return ifp;
+    ifp->fAWTimer = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityHigh,
+                                                         ifp, &AirportItlwmAWDLInterface::awTimerFired);
+    if (!ifp->fAWTimer || !controller->getWorkLoop() ||
+        controller->getWorkLoop()->addEventSource(ifp->fAWTimer) != kIOReturnSuccess) {
+        AWDL_LOG("AW timer setup failed");
+        OSSafeReleaseNULL(ifp->fAWTimer);
+    }
+    ifp->fPeerCacheTimer = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityHigh,
+                                                                ifp, &AirportItlwmAWDLInterface::peerCacheTimerFired);
+    if (!ifp->fPeerCacheTimer || !controller->getWorkLoop() ||
+        controller->getWorkLoop()->addEventSource(ifp->fPeerCacheTimer) != kIOReturnSuccess) {
+        AWDL_LOG("peer cache timer setup failed");
+        OSSafeReleaseNULL(ifp->fPeerCacheTimer);
+    }
+#if __IO80211_TARGET == __MAC_26_0 && !defined(ITL_MACOS27)
+    const auto *ic = controller->fHalService->get80211Controller();
+    ifp->fNativePeerCache = ic->ic_awdl_standalone_roc && ic->ic_awdl_peer_cache;
+#endif
+    if (awUmiAckAllowed()) {
+        ifp->fUmiAckTimer = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityHigh,
+                                                                 ifp, &AirportItlwmAWDLInterface::umiAckTimerFired);
+        if (!ifp->fUmiAckTimer || !controller->getWorkLoop() ||
+            controller->getWorkLoop()->addEventSource(ifp->fUmiAckTimer) != kIOReturnSuccess) {
+            AWDL_LOG("umi ack timer setup failed");
+            OSSafeReleaseNULL(ifp->fUmiAckTimer);
+        }
+    }
+    if (awListenAllowed()) {
+        ifp->fListenTimer = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityHigh,
+                                                                 ifp, &AirportItlwmAWDLInterface::listenTimerFired);
+        if (!ifp->fListenTimer || !controller->getWorkLoop() ||
+            controller->getWorkLoop()->addEventSource(ifp->fListenTimer) != kIOReturnSuccess) {
+            AWDL_LOG("listen timer setup failed");
+            OSSafeReleaseNULL(ifp->fListenTimer);
+        }
+    }
+    if (awListenAllowed() && awTxAllowed()) {
+        ifp->fTxTimer = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityHigh,
+                                                             ifp, &AirportItlwmAWDLInterface::txTimerFired);
+        if (!ifp->fTxTimer || !controller->getWorkLoop() ||
+            controller->getWorkLoop()->addEventSource(ifp->fTxTimer) != kIOReturnSuccess) {
+            AWDL_LOG("tx timer setup failed");
+            OSSafeReleaseNULL(ifp->fTxTimer);
+        }
+    }
+    return ifp;
+}
+
+bool AirportItlwmAWDLInterface::
+init(IO80211Controller *controller, ether_addr *mac, unsigned int role, char const *prefix)
+{
+    if (!IO80211AWDLProtocol::init(controller, mac, role, prefix)) {
+        AWDL_LOG("super::init failed");
+        return false;
+    }
+    fController = nullptr;
+    fDataPlane = nullptr;
+    memcpy(&fMac, mac, sizeof(fMac));
+    memset(&fSyncParams, 0, sizeof(fSyncParams));
+    memset(&fExtensionStateMachineParameters, 0, sizeof(fExtensionStateMachineParameters));
+    memset(&fElectionId, 0, sizeof(fElectionId));
+    memset(&fElectionMetric, 0, sizeof(fElectionMetric));
+    memset(&fElectionRssiThresholds, 0, sizeof(fElectionRssiThresholds));
+    memset(&fMinRate, 0, sizeof(fMinRate));
+    fExtensionStateMachineParametersValid = false;
+    fElectionIdValid = false;
+    fElectionMetricValid = false;
+    fElectionRssiThresholdsValid = false;
+    fMinRateValid = false;
+    fSyncEnabled = false;
+    fEncryptionType = APPLE80211_CIPHER_NONE;
+    fSyncState = 0;
+    fAwdlTrafficMask = 0;
+    fCallCount = 0;
+    fRxAF = 0;
+    fRxAFDropped = 0;
+    fRxGroupSync = 0;
+    fAWTimer = nullptr;
+    fPeerCacheTimer = nullptr;
+    fUmiAckTimer = nullptr;
+    fUmiAckCount = fUmiAckPosted = 0;
+    fPeerCacheDoneCount = fPeerCacheCompleted = fPeerCacheDropped = 0;
+    fAWRunning = false;
+    fRefUs = 0;
+    fMasterResyncPending = false;
+    fRefSeq = 0;
+    fLastValid = false;
+    fLastStartUs = 0;
+    fLastSeq = 0;
+    fAWStarts = 0;
+    fSyncUpdates = 0;
+    fLastSyncErrUs = 0;
+    memset(&fSyncMaster, 0, sizeof(fSyncMaster));
+    memset(&fSyncParent, 0, sizeof(fSyncParent));
+    fSyncMode = 0;
+    fPresenceMode = 0;
+    fMasterPresenceMode = 0;
+    fMasterSlotUs = 0;
+    fAwaitingMasterSync = false;
+    memset(fChanSeq, 0, sizeof(fChanSeq));
+    fChanSeqValid = false;
+    fInAW = false;
+    fTsfOffset = 0;
+    fTsfValid = false;
+    fSyncOutliers = 0;
+    fSyncOutliersTotal = 0;
+    fListenSlot = 0;
+    fListenStarted = 0;
+    fListenBusy = 0;
+    fListenSkippedHome = 0;
+    fListenRecovered = 0;
+    fListenAlignedAtUs = 0;
+    fListenDwellTU = kListenDwellTU;
+    fListenEveryNth = kListenEveryNthSlot;
+    fListenTimer = nullptr;
+    fListenAlign = 1;
+    fListenAlignedActive = false;
+    fListenNextChan = 0;
+    fListenNextDwellTU = 0;
+    fListenNextTxStartUs = fListenNextEndUs = fListenNextResumeUs = 0;
+    fListenAligned = 0;
+    fListenNoSlot = 0;
+    fListenHunt = 0;
+    fHuntStartUs = fHuntNextUs = fListenNextHuntGapUs = 0;
+    memset(fPeers, 0, sizeof(fPeers));
+    fListenPeer = 0;
+    fTxPeerUs = 0;
+    memset(fPendingUnicastMI, 0, sizeof(fPendingUnicastMI));
+    fTxUnicastMIUs = fPeerPauseUs = 0;
+    fPeerUpdates = 0;
+    fPeerPredHit = 0;
+    fPeerPredMiss = 0;
+    fPeerLastErrUs = 0;
+    fRxAFChan6 = 0;
+    fRxAFChan44 = 0;
+    fRxAFChan149 = 0;
+    fRxAFChanOther = 0;
+    fRxAFChan161 = 0;
+    memset(fListenOnChan, 0, sizeof(fListenOnChan));
+    fSyncTmplLen = 0;
+    fSyncTmplSets = 0;
+    fMITmplLen = 0;
+    fOOBSets = 0;
+    fOOBAutoSets = 0;
+    fAfTxMode = 0;
+    fTxTimer = nullptr;
+    fTxChan = 0;
+    fTxPending = 0;
+    fTxMIOffsetUs = 0;
+    fTxMIRetryUs = 0;
+    fTxMIBitmap = 0;
+    fMIFresh = false;
+    fTxMIFirst = 0;
+    fTxSlotUs = fTxEndUs = fTxDataUs = fTxPollUs = fPeerPauseUs = 0;
+    fTxSeq = 0;
+    fMasterChannel = 0;
+    fSecondaryMasterChannel = 0;
+    fTxPSF = 0;
+    fTxMI = 0;
+    fTxRefused = 0;
+    fTxSkipMode = 0;
+    fTxLastErr = 0;
+    fTxLastLen = 0;
+    fDataRx = 0;
+    fDataRxUnicast = 0;
+    fDataTxUnicast = 0;
+    fDataRxBad = 0;
+    fDataRxAmsdu = 0;
+    fDataTxAmsdu = 0;
+    fDataRxNoBuf = 0;
+    fDataRxLastLen = 0;
+    fDataRxLastType = 0;
+    fNdSeeded = fNdSeedSkipped = fNdSeedFailed = 0;
+    memset(fNdPeers, 0, sizeof(fNdPeers));
+    memset(fRxIp, 0, sizeof(fRxIp));
+    fRxIpCount = 0;
+    fRxGroupData = fRxGroupUdp5353 = 0;
+    memset(fLowLatencyDataQ, 0, sizeof(fLowLatencyDataQ));
+    fLowLatencyDataQHead = 0;
+    fLowLatencyDataQCount = 0;
+    fLowLatencySeq = 0;
+    fDataSeq = 0;
+    fDataTx = 0;
+    fPmRxSent = fPmTxSent = fPmRxAdded = fPmTxAdded = fPmFlushes = 0;
+    fPmRxOff = fPmTxOff = 0;
+    fPmState = 0;
+    fDataTxDeferred = 0;
+    fDataTxErr = 0;
+    fGroupInitial = 0;
+    fGroupRepeated = 0;
+    fGroupRepeatQueued = 0;
+    fGroupExpired = 0;
+    fGroupRepeatLastDueUs = 0;
+    fListenOwn = 0;
+    fListenPeerSlots = fListenHandover = 0;
+    memset(fRxGap, 0, sizeof(fRxGap));
+    fBssidSets = 0;
+    fPeerCacheOps = 0;
+    fDataTxNotCommon = 0;
+    fDataTxHeard = 0;
+    AWDL_LOG("role %u prefix %s mac %s", role, prefix, ether_sprintf(mac->octet));
+    return true;
+}
+
+void AirportItlwmAWDLInterface::
+free()
+{
+    AWDL_LOG("calls %llu", fCallCount);
+    endDataPlane();
+    teardownAW();
+    IO80211AWDLProtocol::free();
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setMacAddress(ether_addr &mac)
+{
+    memcpy(&fMac, &mac, sizeof(fMac));
+    AWDL_LOG("%s", ether_sprintf(mac.octet));
+    publishAWDLAddress();
+    return kIOReturnSuccess;
+}
+
+// Give the radio awdl0's address (P2P device MAC, unicast rx accounting).
+void AirportItlwmAWDLInterface::
+publishAWDLAddress()
+{
+    if (!awTxAllowed() || !fController)
+        return;
+    ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (!ic)
+        return;
+    if (ic->ic_awdl_addr_gen && !memcmp(ic->ic_awdl_addr, &fMac, sizeof(fMac)))
+        return;
+    memcpy(ic->ic_awdl_addr, &fMac, sizeof(fMac));
+    ic->ic_awdl_addr_gen++;
+}
+
+#pragma mark - getters with cached state
+
+IOReturn AirportItlwmAWDLInterface::
+getSSID(apple80211_ssid_data *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getCHANNEL(apple80211_channel_data *d)
+{
+    auto *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    const uint8_t active = ic ? ic->ic_awdl_listen_chan : 0;
+    const bool six = active && IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[active]);
+    const uint8_t chan = six ? ieee80211_chan2number(ic, &ic->ic_channels[active]) :
+        (ic && ic->ic_awdl_listener_chan ? ic->ic_awdl_listener_chan : 6);
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->channel.version = APPLE80211_VERSION;
+    d->channel.channel = chan;
+    d->channel.flags = (six ? APPLE80211_C_FLAG_6GHZ :
+        chan <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ) |
+        APPLE80211_C_FLAG_20MHZ;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getBSSID(apple80211_bssid_data *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    memcpy(&d->bssid, &fMac, sizeof(fMac));
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getSTATE(apple80211_state_data *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->state = fAWRunning ? APPLE80211_S_RUN : APPLE80211_S_INIT;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_SYNC_PARAMS(apple80211_awdl_sync_params *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    memcpy(d, &fSyncParams, sizeof(*d));
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->enabled = fSyncEnabled;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_SYNC_STATE(apple80211_awdl_sync_state *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->state = fSyncState;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getPEER_CACHE_MAXIMUM_SIZE(apple80211_peer_cache_maximum_size *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->max_peers = 32;
+    return kIOReturnSuccess;
+}
+
+#pragma mark - setters with cached state
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_SYNC_PARAMS(apple80211_awdl_sync_params *d)
+{
+    fCallCount++;
+    memcpy(&fSyncParams, d, sizeof(fSyncParams));
+    if (fController) {
+        auto ic = fController->fHalService->get80211Controller();
+        ic->ic_awdl_sync_period_tu = d->synchronization_frame_period ?:
+            IEEE80211_AWDL_DEFAULT_SYNC_PERIOD_TU;
+    }
+    AWDL_LOG("aw_len %u aw_period %u ext_len %u sync_frame_period %u",
+             d->availability_window_length, d->availability_window_period,
+             d->extension_length, d->synchronization_frame_period);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *d)
+{
+    fCallCount++;
+    fSyncEnabled = d->enabled != 0;
+    AWDL_LOG("enabled %u", d->enabled);
+    if (!awTimelineAllowed())
+        return kIOReturnSuccess;
+    setProperty("AWDLSyncEnabled", fSyncEnabled);
+    if (fSyncEnabled)
+        startAWTimeline();
+    else
+        stopAWTimeline();
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_SYNC_STATE(apple80211_awdl_sync_state *d)
+{
+    fCallCount++;
+    // IO80211AWDLPeerManager::programChipWithNewMaster: +4 mode, +8 the master
+    // to follow (our own address when we are master), +16 op mode, +20 flags.
+    const uint8_t *raw = (const uint8_t *)d;
+    fSyncState = d->state;
+    AWDL_LOG("state %u", d->state);
+    if (!awTimelineAllowed())
+        return kIOReturnSuccess;
+    const ether_addr previousMaster = fSyncMaster;
+    memcpy(&fSyncMaster, raw + 8, sizeof(fSyncMaster));
+    fSyncMode = *(const uint32_t *)(raw + 16);
+    AWDL_LOG("state %u master %s mode %u flags 0x%x", d->state, ether_sprintf(fSyncMaster.octet),
+             fSyncMode, raw[20]);
+    if (fAWRunning &&
+        (!IEEE80211_ADDR_EQ(&previousMaster, &fSyncMaster) || fAwaitingMasterSync)) {
+        const auto action = [](OSObject *, void *owner, void *, void *, void *) -> IOReturn {
+            auto that = static_cast<AirportItlwmAWDLInterface *>(owner);
+            if (that->fAWRunning) {
+                /* AW events synchronously run elections, which call this ioctl. */
+                that->fMasterResyncPending = true;
+                that->fAWTimer->setTimeoutUS(1);
+            }
+            return kIOReturnSuccess;
+        };
+        IOWorkLoop *loop = _fCommandGate ? _fCommandGate->getWorkLoop() : nullptr;
+        if (_fCommandGate && (!loop || !loop->inGate()))
+            _fCommandGate->runAction(action, this);
+        else
+            action(nullptr, this, nullptr, nullptr, nullptr);
+    }
+    publishSyncState();
+    return kIOReturnSuccess;
+}
+
+// +4 BSSID (Broadcom stores it at ivars +608 and creates its firmware AWDL
+// interface with it, AppleBCMWLANProximityInterface::setAWDL_BSSID); all zero
+// tears the interface down. +10: a second address, logged only.
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_BSSID(apple80211_awdl_bssid *d)
+{
+    fCallCount++;
+    AWDL_LOG("bssid %s", ether_sprintf(d->bssid));
+    if (!awTimelineAllowed())
+        return kIOReturnSuccess;
+    char b[48];
+    snprintf(b, sizeof(b), "%s", ether_sprintf(d->bssid));
+    size_t n = strlen(b);
+    snprintf(b + n, sizeof(b) - n, " %s", ether_sprintf(d->unk_mac));
+    setProperty("AWDLBssid", b);
+    fBssidSets++;
+    setProperty("AWDLBssidSets", fBssidSets, 64);
+    if (!awDataAllowed() || !fController)
+        return kIOReturnSuccess;
+    ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (!ic)
+        return kIOReturnSuccess;
+    static const uint8_t zero[6] = {};
+    bool valid = memcmp(d->bssid, zero, 6) != 0;
+    if (valid == (ic->ic_awdl_bssid_valid != 0) && (!valid || !memcmp(ic->ic_awdl_bssid, d->bssid, 6)))
+        return kIOReturnSuccess;
+    memcpy(ic->ic_awdl_bssid, d->bssid, 6);
+    ic->ic_awdl_bssid_valid = valid;
+    ic->ic_awdl_addr_gen++;     // the P2P MAC is re-programmed before the next dwell
+    return kIOReturnSuccess;
+}
+
+// Broadcom: awdl_peer_op puts the peer (address, HT/VHT/HE caps, its channel
+// sequence) into the firmware peer cache before unicast. Layout as read by
+// AppleBCMWLANProximityInterface::setPEER_CACHE_CONTROL: +4 opcode, +8 MAC,
+// +16 HT IE (45, 26, ...), +44 ampdu, +45 VHT present, +46 VHT IE, +60 HE,
+// +68.. channel sequence.
+IOReturn AirportItlwmAWDLInterface::
+setPEER_CACHE_CONTROL(apple80211_peer_cache_control *d)
+{
+    fCallCount++;
+    if (!awTimelineAllowed() || !d)
+        return kIOReturnSuccess;
+    const uint8_t *r = (const uint8_t *)d;
+    uint32_t op = *(const uint32_t *)(r + 4);
+    fPeerCacheOps++;
+    char s[96];
+    snprintf(s, sizeof(s), "op %u %s ht %u/%u vht %u he %u", op, ether_sprintf((uint8_t *)r + 8),
+             r[16], r[17], r[45], r[60]);
+    setProperty("AWDLPeerCacheLast", s);
+    setProperty("AWDLPeerCacheOps", fPeerCacheOps, 64);
+    if (op == 0 || op == 2 || op == 6) {
+        if (!_fCommandGate || !fController)
+            return fNativePeerCache ? kIOReturnNotReady : kIOReturnSuccess;
+        const IOReturn result = _fCommandGate->runAction([](OSObject *, void *owner, void *data, void *operation,
+                                                            void *) -> IOReturn {
+            auto that = static_cast<AirportItlwmAWDLInterface *>(owner);
+            if (that->fNativePeerCache &&
+                (!that->fPeerCacheTimer || that->fPeerCacheDoneCount == kPeerCacheQueueDepth)) {
+                that->setProperty("AWDLPeerCacheDropped", ++that->fPeerCacheDropped, 32);
+                return kIOReturnNoResources;
+            }
+            ieee80211com *ic = that->fController->fHalService->get80211Controller();
+            if (ic && ic->ic_awdl_peer_cache) {
+                const auto *peer = static_cast<const uint8_t *>(data);
+                int ampduParam = -1;
+                if ((uintptr_t)operation != 2) {
+                    const auto *ht = reinterpret_cast<const ieee80211_ie_htcap *>(peer + 8);
+                    if (ht->hc_id == IEEE80211_ELEMID_HTCAPS && ht->hc_len == sizeof(*ht) - 2)
+                        ampduParam = ht->hc_param;
+                }
+                ic->ic_awdl_peer_cache(ic, (uint32_t)(uintptr_t)operation, peer, ampduParam);
+            }
+            // Answer it, after this handler has returned and the caller is asleep (see the member comment).
+            if (that->fPeerCacheTimer) {
+                if (that->fPeerCacheDoneCount < kPeerCacheQueueDepth) {
+                    uint8_t *slot = that->fPeerCacheDone[that->fPeerCacheDoneCount++];
+                    memcpy(slot, (const uint8_t *)data - 8, kPeerCacheBytes);
+                    const uint32_t result = (uint32_t)(uintptr_t)operation == 2 ? 3 : 1;
+                    memcpy(slot + 4, &result, sizeof(result));
+                    if (that->fPeerCacheDoneCount == 1 || !that->fNativePeerCache)
+                        that->fPeerCacheTimer->setTimeoutMS(10);
+                } else {
+                    that->fPeerCacheDropped++;
+                }
+            }
+            return kIOReturnSuccess;
+        }, this, (void *)(r + 8), (void *)(uintptr_t)op);
+        if (fNativePeerCache)
+            return result;
+    }
+    return kIOReturnSuccess;
+}
+
+void AirportItlwmAWDLInterface::
+umiAckTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    if (auto *self = OSDynamicCast(AirportItlwmAWDLInterface, owner))
+        self->postUmiAcks();
+}
+
+void AirportItlwmAWDLInterface::
+confirmUnicastMI(const uint8_t *peer)
+{
+    if (!fAWRunning || !fUmiAckTimer || fUmiAckCount >= kUmiAckDepth)
+        return;
+    for (unsigned i = 0; i < fUmiAckCount; i++)
+        if (IEEE80211_ADDR_EQ(fUmiAckPeers[i], peer))
+            return;
+    IEEE80211_ADDR_COPY(fUmiAckPeers[fUmiAckCount++], peer);
+    if (fUmiAckCount == 1)
+        fUmiAckTimer->setTimeoutMS(1);
+}
+
+void AirportItlwmAWDLInterface::
+postUmiAcks()
+{
+#ifndef APPLE80211_M_AWDL_UNICAST_AF_STATUS
+#define APPLE80211_M_AWDL_UNICAST_AF_STATUS 69
+#endif
+    uint8_t peers[kUmiAckDepth][6];
+    const unsigned count = fUmiAckCount;
+    memcpy(peers, fUmiAckPeers, sizeof(peers));
+    fUmiAckCount = 0;
+    for (unsigned i = 0; i < count; i++) {
+        uint8_t status[32] = {};
+        memcpy(status, peers[i], 6);            // status[6] = 0: acknowledged
+        postMessage(APPLE80211_M_AWDL_UNICAST_AF_STATUS, status, sizeof(status), false);
+        fUmiAckPosted++;
+    }
+    if (count)
+        setProperty("AWDLUmiAckPosted", fUmiAckPosted, 32);
+}
+
+void AirportItlwmAWDLInterface::
+peerCacheTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    if (auto *self = OSDynamicCast(AirportItlwmAWDLInterface, owner))
+        self->postPeerCacheCompletions();
+}
+
+void AirportItlwmAWDLInterface::
+notePeerCacheData(const uint8_t *address, uint64_t now)
+{
+    if (!fAWRunning)
+        return;
+    auto &peer = peerRecord(address);
+    if ((!peer.seenUs && !peer.observedUs) || !IEEE80211_ADDR_EQ(&peer.mac, address))
+        return;
+    if (peer.cacheDataUs && now - peer.cacheDataUs > kPeerCacheActiveUs)
+        peer.cacheConfirmed = false;
+    peer.cacheDataUs = now;
+}
+
+void AirportItlwmAWDLInterface::
+requestNativePeerCache(uint64_t now)
+{
+#if __IO80211_TARGET == __MAC_26_0 && !defined(ITL_MACOS27)
+    static constexpr uint64_t kPeerCacheRetryUs = 1000000;
+    if (!fPeerCacheTimer || fPeerCacheDoneCount)
+        return;
+    for (auto &peer : fPeers) {
+        if (!peer.cacheDataUs || now < peer.cacheDataUs || now - peer.cacheDataUs > kPeerCacheActiveUs ||
+            peer.cacheConfirmed || (peer.cacheAskedUs && now - peer.cacheAskedUs < kPeerCacheRetryUs))
+            continue;
+        // Skywalk injection bypasses the native hooks that cache a peer on first data.
+        ether_addr address = peer.mac;
+        peer.cacheAskedUs = now;
+        unsigned alreadyCached = 0;
+        cachePeer(&address, &alreadyCached);
+        setProperty("AWDLPeerCacheAsked", ++fNativePeerCacheAsked, 32);
+        if (alreadyCached && IEEE80211_ADDR_EQ(&peer.mac, &address)) {
+            peer.cacheConfirmed = true;
+            setProperty("AWDLPeerCacheAlready", ++fNativePeerCacheAlready, 32);
+        }
+        break;
+    }
+#endif
+}
+
+void AirportItlwmAWDLInterface::
+postPeerCacheCompletions()
+{
+#ifndef APPLE80211_M_PEER_CACHE_CONTROL
+#define APPLE80211_M_PEER_CACHE_CONTROL 51
+#endif
+    const unsigned count = fPeerCacheDoneCount;
+    for (unsigned i = 0; i < count && fPeerCacheDoneCount; i++) {
+        uint8_t record[kPeerCacheBytes];
+        memcpy(record, fPeerCacheDone[0], sizeof(record));
+        --fPeerCacheDoneCount;
+        memmove(fPeerCacheDone, fPeerCacheDone + 1, fPeerCacheDoneCount * sizeof(record));
+        if (fNativePeerCache) {
+            uint32_t operation;
+            ether_addr address;
+            memcpy(&operation, record + 4, sizeof(operation));
+            memcpy(&address, record + 8, sizeof(address));
+            reportDataPathEvents(APPLE80211_M_PEER_CACHE_CONTROL, record, sizeof(record), false);
+            if (operation == 3) {
+                auto &peer = peerRecord(address.octet);
+                if (IEEE80211_ADDR_EQ(&peer.mac, &address)) {
+                    peer.cacheConfirmed = false;
+                    peer.cacheAskedUs = 0;
+                }
+            }
+        } else {
+            postMessage(APPLE80211_M_PEER_CACHE_CONTROL, record, sizeof(record), false);
+        }
+        fPeerCacheCompleted++;
+    }
+    if (count) {
+        setProperty("AWDLPeerCacheCompleted", fPeerCacheCompleted, 32);
+        if (fPeerCacheDropped)
+            setProperty("AWDLPeerCacheDropped", fPeerCacheDropped, 32);
+    }
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *d)
+{
+    fCallCount++;
+    fPresenceMode = d->mode;
+    AWDL_LOG("mode %u", d->mode);
+    return kIOReturnSuccess;
+}
+
+#pragma mark - stage 3: transmit peer-manager PSF and MI payloads
+
+// Payload pointers come from IO80211AWDLPeerManager's own buffers
+// (updateSyncFrameTemplate: 512 bytes on its stack; buildMasterIndicationTemplate:
+// 0x4b0 bytes in its ivars). Only copy from kernel addresses.
+static bool awdlKernelPtr(const void *p)
+{
+    return (uintptr_t)p >= 0xffffff8000000000ULL;
+}
+
+// "type:len type:len ..." of a TLV buffer, to check which TLVs the system
+// supplies and which the firmware is expected to add.
+static void awdlTLVList(const uint8_t *b, size_t len, char *out, size_t outLen)
+{
+    size_t off = 0, n = 0;
+    out[0] = 0;
+    while (off + 3 <= len && n + 12 < outLen) {
+        uint16_t tlen = b[off + 1] | (b[off + 2] << 8);
+        n += snprintf(out + n, outLen - n, "%s%u:%u", n ? " " : "", b[off], tlen);
+        off += 3 + tlen;
+    }
+    if (off != len && n + 12 < outLen)
+        snprintf(out + n, outLen - n, " !%zu/%zu", off, len);
+}
+
+static void awdlHex(const uint8_t *b, size_t len, char *out, size_t outLen)
+{
+    size_t n = 0;
+    out[0] = 0;
+    for (size_t i = 0; i < len && n + 3 < outLen; i++)
+        n += snprintf(out + n, outLen - n, "%02x", b[i]);
+}
+
+// ioctl 151, from IO80211AWDLPeerManager::updateSyncFrameTemplate: +4 length,
+// +8 pointer. TLVs only (service params, election v2, data path state, ...);
+// Broadcom hands it to the firmware ("awdl_payload"), which adds the AWDL
+// header, the sync parameters and the channel sequence when it sends a PSF.
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_frame_template *d)
+{
+    fCallCount++;
+    const uint8_t *raw = (const uint8_t *)d;
+    uint32_t len = *(const uint32_t *)(raw + 4);
+    const uint8_t *p = *(const uint8_t * const *)(raw + 8);
+    AWDL_LOG("version %u len %u", d->version, len);
+    if (!awTimelineAllowed() || !len || len > sizeof(fSyncTmpl) || !awdlKernelPtr(p))
+        return kIOReturnSuccess;
+    memcpy(fSyncTmpl, p, len);
+    fSyncTmplLen = (uint16_t)len;
+    fSyncTmplSets++;
+    char tlvs[160];
+    awdlTLVList(fSyncTmpl, len, tlvs, sizeof(tlvs));
+    setProperty("AWDLTxSyncTmplLen", len, 32);
+    setProperty("AWDLTxSyncTmplSets", fSyncTmplSets, 64);
+    setProperty("AWDLTxSyncTmplTLVs", tlvs);
+    return kIOReturnSuccess;
+}
+
+// ioctl 149 (send now; also IO80211AWDLPeerManager::sendUnicastMI) and 225
+// (auto, from updatePrimaryPayloadMI). Layout from those builders and from
+// AppleBCMWLANProximityInterface::setAWDL_OOB_(AUTO_)REQUEST:
+// +4 destination MAC (ff.. for broadcast MI), +12 tx offset in the AW (us,
+// auto), +16 MI bitmap (auto), +20 u16 (6, or 14 for UMI on the dwell
+// channel), +22 6 bytes from PeerManager ivars (inferred: our address or the
+// AWDL BSSID), +40 payload length, +48 payload pointer. The payload is TLVs
+// (election v2, data path state, AirDrop, arpa, service params/responses).
+void AirportItlwmAWDLInterface::
+recordOOB(const void *req, bool autoReq)
+{
+    const uint8_t *raw = (const uint8_t *)req;
+    uint16_t len;
+    const uint8_t *p;
+    memcpy(&len, raw + 40, sizeof(len));
+    memcpy(&p, raw + 48, sizeof(p));
+    const uint16_t oldMILen = fMITmplLen;
+    char hdr[48 * 2 + 1];
+    awdlHex(raw, 48, hdr, sizeof(hdr));
+    setProperty(autoReq ? "AWDLTxOOBAutoHdr" : "AWDLTxOOBHdr", hdr);
+    if (autoReq) {
+        uint32_t offsetUs, bitmap;
+        memcpy(&offsetUs, raw + 12, sizeof(offsetUs));
+        memcpy(&bitmap, raw + 16, sizeof(bitmap));
+        fOOBAutoSets++;
+        fMITmplLen = 0;
+        fTxMIOffsetUs = offsetUs;
+        fTxMIBitmap = bitmap;
+        setProperty("AWDLTxOOBAutoSets", fOOBAutoSets, 64);
+        setProperty("AWDLTxMIBitmap", bitmap, 32);
+        setProperty("AWDLTxMIOffsetUs", offsetUs, 32);
+    } else {
+        fOOBSets++;
+        setProperty("AWDLTxOOBSets", fOOBSets, 64);
+    }
+    if (!len || len > sizeof(fMITmpl) || !awdlKernelPtr(p))
+        return;
+    char tlvs[200];
+    awdlTLVList(p, len, tlvs, sizeof(tlvs));
+    setProperty(autoReq ? "AWDLTxOOBAutoTLVs" : "AWDLTxOOBTLVs", tlvs);
+    char type2Hex[1025];
+    size_t type2Length = 0;
+    awdlType2TLVHex(p, len, type2Hex, sizeof(type2Hex), type2Length);
+    setProperty(autoReq ? "AWDLTxOOBAutoType2" : "AWDLTxOOBType2", type2Hex);
+    setProperty(autoReq ? "AWDLTxOOBAutoType2Len" : "AWDLTxOOBType2Len", type2Length, 32);
+    setProperty(autoReq ? "AWDLTxOOBAutoLen" : "AWDLTxOOBLen", len, 32);
+    if (autoReq) {
+        if (oldMILen != len || memcmp(fMITmpl, p, len))
+            fMIFresh = true;
+        memcpy(fMITmpl, p, len);
+        fMITmplLen = len;
+        if (fMIFresh && fAWRunning && fTxTimer && hostUs() < fTxEndUs) {
+            fTxPending |= kTxPendingMI;
+            fTxMIRetryUs = 0;
+            fTxPollUs = 0;
+            scheduleTxTimer();
+        }
+    }
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_OOB_REQUEST(apple80211_awdl_oob_request *d)
+{
+    fCallCount++;
+    if (!d || !fController || !_fCommandGate)
+        return kIOReturnBadArgument;
+    auto action = [](OSObject *, void *owner, void *arg, void *, void *) -> IOReturn {
+        auto that = static_cast<AirportItlwmAWDLInterface *>(owner);
+        const uint8_t *raw = static_cast<const uint8_t *>(arg);
+        uint16_t len = *(const uint16_t *)(raw + 40);
+        const uint8_t *payload = *(const uint8_t * const *)(raw + 48);
+        if (len > sizeof(that->fMITmpl) || (len && !awdlKernelPtr(payload)))
+            return kIOReturnBadArgument;
+        if (awTimelineAllowed())
+            that->recordOOB(raw, false);
+        if (!awTxAllowed() || !that->fAWRunning || that->fAfTxMode == 3)
+            return kIOReturnNotReady;
+        ieee80211com *ic = that->fController->fHalService->get80211Controller();
+        if (!ic || !ic->ic_awdl_tx || !that->fTxTimer)
+            return kIOReturnNotReady;
+        const uint8_t *destination = raw + 4;
+        const uint8_t channel = (uint8_t)ic->ic_awdl_listen_chan;
+        if (IEEE80211_IS_MULTICAST(destination)) {
+            if (!channel)
+                return kIOReturnNotReady;
+            const int err = that->sendAWDLFrame(true, channel, destination, payload, len);
+            if (err == EAGAIN || err == EBUSY || err == ENOBUFS)
+                return kIOReturnBusy;
+            return err ? kIOReturnError : kIOReturnSuccess;
+        }
+        const uint64_t now = hostUs();
+        const uint8_t observed = that->observedPeerChannel(now, destination);
+        if (!channel && !observed && !that->findPeerSchedule(destination, now))
+            return kIOReturnNotReady;
+        PendingUnicastMI *available = nullptr;
+        for (auto &request : that->fPendingUnicastMI) {
+            if (request.expiresUs <= now) {
+                if (!available)
+                    available = &request;
+            } else if (IEEE80211_ADDR_EQ(request.peer, destination)) {
+                return kIOReturnBusy;
+            }
+        }
+        if (!available)
+            return kIOReturnBusy;
+        IEEE80211_ADDR_COPY(available->peer, destination);
+        available->channel = observed ? observed : channel;
+        available->length = len;
+        if (len)
+            memcpy(available->payload, payload, len);
+        // IO80211Family waits up to three seconds for the peer's TX status.
+        available->expiresUs = now + 3000000;
+        if (now < that->fTxEndUs) {
+            that->fTxUnicastMIUs = MAX(now, that->fTxSlotUs);
+            that->scheduleTxTimer();
+        }
+        return kIOReturnSuccess;
+    };
+    IOWorkLoop *workLoop = _fCommandGate->getWorkLoop();
+    if (workLoop && workLoop->inGate())
+        return action(_fCommandGate, this, d, nullptr, nullptr);
+    return _fCommandGate->runAction(action, this, d);
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request *d)
+{
+    fCallCount++;
+    if (!d)
+        return kIOReturnBadArgument;
+    recordOOB(d, true);
+    return kIOReturnSuccess;
+}
+
+// ioctl 208, IO80211AWDLPeerManager::setAFTXMode: +4 mode (3 = suppress, e.g.
+// infra on 2.4 GHz; 0 = allow). Broadcom: iovar awdl_aftxmode.
+// +4 channel number (AppleBCMWLANProximityInterface::setAWDL_MASTER_CHANNEL).
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_MASTER_CHANNEL(apple80211_awdl_master_channel *d)
+{
+    fCallCount++;
+    if (!d)
+        return kIOReturnBadArgument;
+    fMasterChannel = *(const uint32_t *)((const uint8_t *)d + 4);
+    AWDL_LOG("channel %u", fMasterChannel);
+    if (awTimelineAllowed())
+        setProperty("AWDLMasterChannel", fMasterChannel, 32);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_SECONDARY_MASTER_CHANNEL(apple80211_awdl_secondary_master_channel *d)
+{
+    fCallCount++;
+    if (!d)
+        return kIOReturnBadArgument;
+    fSecondaryMasterChannel = *(const uint32_t *)((const uint8_t *)d + 4);
+    AWDL_LOG("secondary channel %u", fSecondaryMasterChannel);
+    if (awTimelineAllowed())
+        setProperty("AWDLSecondaryMasterChannel", fSecondaryMasterChannel, 32);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *d)
+{
+    fCallCount++;
+    fAfTxMode = *(const uint32_t *)((const uint8_t *)d + 4);
+    AWDL_LOG("mode %u", fAfTxMode);
+    if (awTimelineAllowed())
+        setProperty("AWDLTxAfMode", fAfTxMode, 32);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(apple80211_awdl_sync_channel_sequence *d)
+{
+    fCallCount++;
+    if (!awTimelineAllowed())
+        return kIOReturnSuccess;
+    const uint8_t *raw = (const uint8_t *)d;
+    if (raw[kChanSeqCount] < 1 || raw[kChanSeqCount] > kChanSeqMax)
+        return kIOReturnBadArgument;
+    memcpy(fChanSeq, raw, sizeof(fChanSeq));
+    fChanSeqValid = true;
+    char seq[kChanSeqMax * 4 + 1] = {};
+    for (unsigned i = 0, n = 0; i < raw[kChanSeqCount] && n + 4 < sizeof(seq); i++) {
+        const apple80211_channel *c = (const apple80211_channel *)(raw + kChanSeqEntries) + i;
+        n += snprintf(seq + n, sizeof(seq) - n, " %u", c->channel);
+    }
+    AWDL_LOG("count %u enc %u step %u:%s", raw[kChanSeqCount], raw[6], raw[kChanSeqStep], seq);
+    setProperty("AWDLChanSeq", seq);
+    char hdr[32];
+    snprintf(hdr, sizeof(hdr), "enc %u step %u dup %u fill %u", raw[6], raw[kChanSeqStep], raw[8], raw[9]);
+    setProperty("AWDLChanSeqHdr", hdr);
+    if (awDataAllowed() && awListenAllowed() && fAWRunning)
+        scheduleAlignedListen(hostUs());
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(apple80211_awdl_sync_channel_sequence *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!fChanSeqValid)
+        return kIOReturnUnsupported;
+    // IO80211Family reads back the programmed schedule. The host maps its active
+    // slots to the available RF channel when scheduling and encoding on-air frames.
+    memcpy(d, fChanSeq, sizeof(fChanSeq));
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!awTimelineAllowed())
+        return kIOReturnUnsupported;
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->mode = presenceMode();
+    return kIOReturnSuccess;
+}
+
+#pragma mark - getters without a known layout
+
+AWDL_GET_STUB(AWDL_ELECTION_PARAMS, apple80211_awdl_election_params)
+AWDL_GET_STUB(AWDL_DEVICE_CAPABILITIES, apple80211_awdl_device_capabilities)
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!fExtensionStateMachineParametersValid)
+        return kIOReturnNotReady;
+    *d = fExtensionStateMachineParameters;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_ELECTION_ID(apple80211_awdl_election_id *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!fElectionIdValid)
+        return kIOReturnNotReady;
+    *d = fElectionId;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_ELECTION_METRIC(apple80211_awdl_election_metric *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!fElectionMetricValid)
+        return kIOReturnNotReady;
+    *d = fElectionMetric;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_ELECTION_RSSI_THRESHOLDS(apple80211_awdl_election_rssi_thresholds *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!fElectionRssiThresholdsValid)
+        return kIOReturnNotReady;
+    *d = fElectionRssiThresholds;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_MIN_RATE(apple80211_awdl_min_rate *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!fMinRateValid)
+        return kIOReturnNotReady;
+    *d = fMinRate;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_MASTER_CHANNEL(apple80211_awdl_master_channel *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->master_channel = fMasterChannel;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_SECONDARY_MASTER_CHANNEL(apple80211_awdl_secondary_master_channel *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->secondary_master_channel = fSecondaryMasterChannel;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    memcpy(reinterpret_cast<uint8_t *>(d) + 4, &fAfTxMode, sizeof(fAfTxMode));
+    return kIOReturnSuccess;
+}
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_ENCRYPTION_TYPE(apple80211_encrypt *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    reinterpret_cast<uint32_t *>(d)[0] = APPLE80211_VERSION;
+    reinterpret_cast<uint32_t *>(d)[1] = fEncryptionType;
+    return kIOReturnSuccess;
+}
+AWDL_GET_STUB(AWDL_TXCAL_PERIOD, apple80211_awdl_txcal_period)
+AWDL_GET_STUB(AWDL_DEV_STATS, apple80211_awdl_dev_stats)
+AWDL_GET_STUB(AWDL_DFSP_CONFIG, apple80211_awdl_dfsp_config)
+AWDL_GET_STUB(AWDL_CCA, apple80211_awdl_cca)
+IOReturn AirportItlwmAWDLInterface::
+getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(apple80211_awdl_cap *d)
+{
+    if (!d)
+        return kIOReturnBadArgument;
+    d->version = APPLE80211_VERSION;
+    d->cap = 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+getLLW_PARAMS(apple80211_llw_params *d)
+{
+    fCallCount++;
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!_fCommandGate)
+        return kIOReturnUnsupported;
+    return _fCommandGate->runAction([](OSObject *, void *owner, void *arg, void *, void *) -> IOReturn {
+        auto *that = static_cast<AirportItlwmAWDLInterface *>(owner);
+        auto *params = reinterpret_cast<uint8_t *>(arg);
+        params[0x0b] = (that->fAwdlTrafficMask & AirportItlwmAWDLInterface::kAwdlTrafficLLWParams) != 0;
+        return kIOReturnSuccess;
+    }, this, d);
+}
+
+#pragma mark - AWDL setters
+
+AWDL_SET_STUB(SSID, apple80211_ssid_data)
+AWDL_SET_STUB(CHANNEL, apple80211_channel_data)
+AWDL_SET_STUB(AWDL_ELECTION_PARAMS, apple80211_awdl_election_params)
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter *d)
+{
+    fCallCount++;
+    if (!d || d->version > APPLE80211_VERSION)
+        return kIOReturnBadArgument;
+    fExtensionStateMachineParameters = *d;
+    fExtensionStateMachineParameters.version = APPLE80211_VERSION;
+    fExtensionStateMachineParametersValid = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_ELECTION_ID(apple80211_awdl_election_id *d)
+{
+    fCallCount++;
+    if (!d || d->version > APPLE80211_VERSION)
+        return kIOReturnBadArgument;
+    fElectionId = *d;
+    fElectionId.version = APPLE80211_VERSION;
+    fElectionIdValid = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_ELECTION_METRIC(apple80211_awdl_election_metric *d)
+{
+    fCallCount++;
+    if (!d || d->version > APPLE80211_VERSION)
+        return kIOReturnBadArgument;
+    fElectionMetric = *d;
+    fElectionMetric.version = APPLE80211_VERSION;
+    fElectionMetricValid = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_ELECTION_RSSI_THRESHOLDS(apple80211_awdl_election_rssi_thresholds *d)
+{
+    fCallCount++;
+    if (!d || d->version > APPLE80211_VERSION)
+        return kIOReturnBadArgument;
+    fElectionRssiThresholds = *d;
+    fElectionRssiThresholds.version = APPLE80211_VERSION;
+    fElectionRssiThresholdsValid = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAwdlTrafficReason(uint8_t reason, bool active)
+{
+    ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (!ic || !ic->ic_awdl_set_low_latency)
+        return kIOReturnUnsupported;
+    const uint8_t previous = fAwdlTrafficMask;
+    const bool previousLowLatency = previous != 0;
+    if (active)
+        fAwdlTrafficMask |= reason;
+    else
+        fAwdlTrafficMask &= static_cast<uint8_t>(~reason);
+    const bool lowLatency = fAwdlTrafficMask != 0;
+    if (lowLatency == previousLowLatency)
+        return kIOReturnSuccess;
+    int err = ic->ic_awdl_set_low_latency(ic, lowLatency);
+    if (err) {
+        fAwdlTrafficMask = previous;
+        return kIOReturnError;
+    }
+    setProperty("AWDLLowLatencyActive", lowLatency);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_peer_traffic_registration *d)
+{
+    fCallCount++;
+    if (!d || d->name_len == 0 || d->name_len > sizeof(d->name))
+        return kIOReturnBadArgument;
+    static const char kAirDropService[] = "wifid-assisted-discovery";
+    static const char kSidecarService[] = "sidecar";
+    auto nameMatches = [d](const char *name, size_t length) {
+        if (d->name_len == length)
+            return memcmp(d->name, name, length) == 0;
+        return d->name_len == length + 1 && d->name[length] == '\0' &&
+            memcmp(d->name, name, length) == 0;
+    };
+    uint8_t serviceBit = 0;
+    if (nameMatches(kAirDropService, sizeof(kAirDropService) - 1))
+        serviceBit = kAwdlTrafficAirDrop;
+    else if (nameMatches(kSidecarService, sizeof(kSidecarService) - 1))
+        serviceBit = kAwdlTrafficSidecar;
+    else
+        return kIOReturnSuccess;
+    if (!fController || !_fCommandGate)
+        return kIOReturnUnsupported;
+    return _fCommandGate->runAction([](OSObject *, void *owner, void *arg,
+        void *serviceArg, void *) -> IOReturn {
+        auto that = static_cast<AirportItlwmAWDLInterface *>(owner);
+        auto *registration = static_cast<apple80211_awdl_peer_traffic_registration *>(arg);
+        auto *serviceBit = static_cast<uint8_t *>(serviceArg);
+        IOReturn err = that->setAwdlTrafficReason(*serviceBit, registration->active != 0);
+        if (err != kIOReturnSuccess)
+            return err;
+        if (*serviceBit == AirportItlwmAWDLInterface::kAwdlTrafficAirDrop)
+            that->setProperty("AWDLDiscoveryActive", registration->active != 0);
+        else
+            that->setProperty("AWDLSidecarActive", registration->active != 0);
+        return kIOReturnSuccess;
+    }, this, d, &serviceBit);
+}
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_MIN_RATE(apple80211_awdl_min_rate *d)
+{
+    fCallCount++;
+    if (!d || d->version > APPLE80211_VERSION)
+        return kIOReturnBadArgument;
+    fMinRate = *d;
+    fMinRate.version = APPLE80211_VERSION;
+    fMinRateValid = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_ENCRYPTION_KEYS(apple80211_key *d)
+{
+    fCallCount++;
+    if (!d || !fController || !awDataAllowed())
+        return kIOReturnBadArgument;
+    ieee80211com *ic = fController->fHalService->get80211Controller();
+    if (!ic || !ic->ic_awdl_key || !_fCommandGate)
+        return kIOReturnUnsupported;
+    const bool remove = d->key_cipher_type == APPLE80211_CIPHER_NONE;
+    if (!remove && (d->key_cipher_type != APPLE80211_CIPHER_AES_CCM || d->key_len != 16 ||
+        d->key_index >= 4 || d->key_rsc_len > APPLE80211_RSC_LEN))
+        return kIOReturnUnsupported;
+    return _fCommandGate->runAction([](OSObject *, void *owner, void *arg, void *, void *) -> IOReturn {
+        auto that = static_cast<AirportItlwmAWDLInterface *>(owner);
+        auto *key = static_cast<apple80211_key *>(arg);
+        ieee80211com *ic = that->fController->fHalService->get80211Controller();
+        uint32_t flags = 0;
+        if (key->key_flags & APPLE80211_KEY_FLAG_MULTICAST)
+            flags |= IEEE80211_AWDL_KEY_GROUP;
+        if (key->key_flags & APPLE80211_KEY_FLAG_TX)
+            flags |= IEEE80211_AWDL_KEY_TX;
+        if (key->key_flags & APPLE80211_KEY_FLAG_RX)
+            flags |= IEEE80211_AWDL_KEY_RX;
+        uint64_t rsc = key->key_rsc_len >= 6 ? LE_READ_6(key->key_rsc) : 0;
+        int err = ic->ic_awdl_key(ic, key->key_ea.octet, (uint8_t)key->key_index,
+            key->key, (uint8_t)key->key_len, flags, rsc,
+            key->key_cipher_type == APPLE80211_CIPHER_NONE);
+        return err ? kIOReturnError : kIOReturnSuccess;
+    }, this, d);
+}
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_ENCRYPTION_TYPE(apple80211_encrypt *d)
+{
+    fCallCount++;
+    if (!d || !fController || !_fCommandGate)
+        return kIOReturnBadArgument;
+    uint32_t type = reinterpret_cast<uint32_t *>(d)[1];
+    if (type != APPLE80211_CIPHER_NONE && type != APPLE80211_CIPHER_AES_CCM)
+        return kIOReturnUnsupported;
+    return _fCommandGate->runAction([](OSObject *, void *owner, void *value, void *, void *) -> IOReturn {
+        auto that = static_cast<AirportItlwmAWDLInterface *>(owner);
+        ieee80211com *ic = that->fController->fHalService->get80211Controller();
+        if (!ic || !ic->ic_awdl_set_encryption)
+            return kIOReturnUnsupported;
+        uint32_t type = (uint32_t)(uintptr_t)value;
+        int err = ic->ic_awdl_set_encryption(ic, type);
+        if (err)
+            return kIOReturnError;
+        that->fEncryptionType = type;
+        return kIOReturnSuccess;
+    }, this, (void *)(uintptr_t)type);
+}
+AWDL_SET_STUB(AWDL_TXCAL_PERIOD, apple80211_awdl_txcal_period)
+IOReturn AirportItlwmAWDLInterface::
+setAWDL_AWDL_ADVERTISERS(awdl_peer_advert_add *d)
+{
+    fCallCount++;
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!awTimelineAllowed())
+        return kIOReturnSuccess;
+    /*
+     * IO80211AWDLElectionParameters names the elected root and this ioctl
+     * carries the parent whose synchronization frames relay that clock.
+     * Its fixed address slot is +0x26 (25G229 programChipWithNewMaster).
+     */
+    const uint8_t *raw = reinterpret_cast<const uint8_t *>(d);
+    static const ether_addr zero = {};
+    ether_addr parent;
+    memcpy(&parent, raw + 0x26, sizeof(parent));
+    const ether_addr previousParent = fSyncParent;
+    if ((parent.octet[0] & 1) || IEEE80211_ADDR_EQ(&parent, &zero))
+        memset(&fSyncParent, 0, sizeof(fSyncParent));
+    else
+        fSyncParent = parent;
+    if (!IEEE80211_ADDR_EQ(&previousParent, &fSyncParent))
+        fAwaitingMasterSync = true;
+    char parentText[18], rootText[18], value[64];
+    snprintf(parentText, sizeof(parentText), "%s", ether_sprintf(fSyncParent.octet));
+    snprintf(rootText, sizeof(rootText), "%s", ether_sprintf(fSyncMaster.octet));
+    snprintf(value, sizeof(value), "%s root %s", parentText, rootText);
+    setProperty("AWDLAdvertisers", value);
+    return kIOReturnSuccess;
+}
+AWDL_SET_STUB(AWDL_DFSP_CONFIG, apple80211_awdl_dfsp_config)
+AWDL_SET_STUB(AWDL_DFSP_UCSA_CONFIG, apple80211_awdl_dfsp_ucsa_config)
+IOReturn AirportItlwmAWDLInterface::
+setCOMPANION_SKYWALK_IF_CREATE(apple80211_companion_skywalk_if_create *data)
+{
+#ifndef AIRPORT_WCL
+    // llw0 is created only on the WCL targets; Sonoma has no companion path yet.
+    (void)data;
+    return kIOReturnUnsupported;
+#else
+    if (!data)
+        return kIOReturnBadArgument;
+    AirportItlwm *controller = OSDynamicCast(AirportItlwm, getController());
+    if (!controller)
+        return kIOReturnNotReady;
+    // The native request owns the companion interface's lifetime.
+    if (!itlAWDLLlwFlag()) {
+        controller->setProperty("AWDLLlwStatus", "off (AWDL disabled)");
+        return kIOReturnSuccess;
+    }
+    uint8_t *request = reinterpret_cast<uint8_t *>(data);
+    if (!_fCommandGate)
+        return kIOReturnNotReady;
+    return _fCommandGate->runAction([](OSObject *, void *owner, void *arg, void *, void *) -> IOReturn {
+        auto *driver = static_cast<AirportItlwm *>(owner);
+        auto *request = static_cast<uint8_t *>(arg);
+        uint32_t operation;
+        memcpy(&operation, request + 4, sizeof(operation));
+        if (operation == 0) {
+            if (driver->fLLWBsdIf && !driver->fLLWBsdIf->bsdRegistrationComplete())
+                return kIOReturnBusy;
+            return driver->destroyLowLatencyInterface();
+        }
+        if (operation != 1)
+            return kIOReturnSuccess;
+        return driver->createLowLatencyInterface(reinterpret_cast<char *>(request + 8));
+    }, controller, request);
+#endif
+}
+AWDL_SET_STUB(AWDL_OOB_SEC_PAYLOAD_REQUEST, apple80211_awdl_af_sec_payload_request)
+IOReturn AirportItlwmAWDLInterface::
+setLLW_PARAMS(apple80211_llw_params *d)
+{
+    fCallCount++;
+    if (!d)
+        return kIOReturnBadArgument;
+    if (!fController || !_fCommandGate)
+        return kIOReturnUnsupported;
+    return _fCommandGate->runAction([](OSObject *, void *owner, void *arg, void *, void *) -> IOReturn {
+        auto *that = static_cast<AirportItlwmAWDLInterface *>(owner);
+        const auto *params = reinterpret_cast<const uint8_t *>(arg);
+        // Apple CoreMac LLW_PARAMS stores its enable flag at byte offset 0x0b.
+        return that->setAwdlTrafficReason(kAwdlTrafficLLWParams, params[0x0b] != 0);
+    }, this, d);
+}
+AWDL_SET_STUB(TX_RATE, apple80211_tx_rate)
+AWDL_SET_STUB(P2P_COEX_PROTECTION, apple80211_p2p_coex_protection)
+AWDL_SET_STUB(PSF_DWELL, apple80211_awdl_psf_dwell_params)
+#if !(__IO80211_TARGET == __MAC_14_4 || __IO80211_TARGET == __MAC_14_0)
+AWDL_SET_STUB(AWDL_CONFIG, apple80211_awdl_config_request)
+#endif
+AWDL_SET_STUB(AWDL_RTG_PEER_STATS_CONFIG, apple80211_rtg_peer_stats_cfg)
+
+#endif /* ITL_AWDL_TARGET */
