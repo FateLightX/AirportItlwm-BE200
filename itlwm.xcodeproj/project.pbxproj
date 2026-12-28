@@ -3429,7 +3429,6 @@
 				1EE81010096D5892BA04A0E1 /* AirportItlwmAWDLInterface.cpp in Sources */,
 				A1B2C3D4E5F60718293A4B11 /* AirportItlwmAWDLPlane.cpp in Sources */,
 				A7D000012026100700000001 /* ItlDma.cpp in Sources */,
-				F8D94CA62B9ABFE20081A3C4 /* rs.cpp in Sources */,
 				F8D94CA72B9ABFE20081A3C4 /* _mbuf.cpp in Sources */,
 				F8D94CA82B9ABFE20081A3C4 /* ieee80211_ra.c in Sources */,
 				F8D94CA92B9ABFE20081A3C4 /* _task.cpp in Sources */,
@@ -3489,23 +3488,7 @@
 				F8D94CDD2B9ABFE20081A3C4 /* ItlIwx.cpp in Sources */,
 				14BA3EB9CA00385AEA097AC1 /* ItlIwxMld.cpp in Sources */,
 				05CE876E5DD1273BACA2257F /* ItlIwxApi86.cpp in Sources */,
-				F8D94CDE2B9ABFE20081A3C4 /* utils.cpp in Sources */,
-				F8D94CDF2B9ABFE20081A3C4 /* fw.cpp in Sources */,
-				F8D94CE02B9ABFE20081A3C4 /* io.cpp in Sources */,
-				F8D94CE12B9ABFE20081A3C4 /* rx.cpp in Sources */,
-				F8D94CE22B9ABFE20081A3C4 /* coex.cpp in Sources */,
-				F8D94CE32B9ABFE20081A3C4 /* tx.cpp in Sources */,
-				F8D94CE42B9ABFE20081A3C4 /* hw.cpp in Sources */,
-				F8D94CE52B9ABFE20081A3C4 /* ItlIwn.cpp in Sources */,
-				F8D94CE62B9ABFE20081A3C4 /* phy.cpp in Sources */,
-				F8D94CE72B9ABFE20081A3C4 /* mac80211.cpp in Sources */,
-				F8D94CE82B9ABFE20081A3C4 /* nvm.cpp in Sources */,
-				F8D94CE92B9ABFE20081A3C4 /* ctxt.cpp in Sources */,
-				F8D94CEA2B9ABFE20081A3C4 /* led.cpp in Sources */,
-				F8D94CEB2B9ABFE20081A3C4 /* power.cpp in Sources */,
-				F8D94CEC2B9ABFE20081A3C4 /* scan.cpp in Sources */,
 				F8D94CED2B9ABFE20081A3C4 /* IOPCIEDeviceWrapper.cpp in Sources */,
-				F8D94CEE2B9ABFE20081A3C4 /* ItlIwm.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -4391,6 +4374,7 @@
 				PRODUCT_MODULE_NAME = AirportItlwm;
 				PRODUCT_NAME = AirportItlwm;
 				SYSTEM_HEADER_SEARCH_PATHS = "itl80211/openbsd itl80211 include";
+				EXPORTED_SYMBOLS_FILE = itlwm/exported_symbols_iwx.txt;
 				WRAPPER_EXTENSION = kext;
 			};
 			name = Debug;
@@ -4461,6 +4445,7 @@
 				PRODUCT_MODULE_NAME = AirportItlwm;
 				PRODUCT_NAME = AirportItlwm;
 				SYSTEM_HEADER_SEARCH_PATHS = "itl80211/openbsd itl80211 include";
+				EXPORTED_SYMBOLS_FILE = itlwm/exported_symbols_iwx.txt;
 				WRAPPER_EXTENSION = kext;
 			};
 			name = Release;

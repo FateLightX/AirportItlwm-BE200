@@ -117,7 +117,50 @@ xcodebuild -project itlwm.xcodeproj -scheme AirportItlwm-Tahoe \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 ```
 
-## 当前产物
+## 当前产物（Slim 精简版，2026-12-29）
+
+2026-12-29 在 Clean 版基础上进一步精简，只适配本机 BE200（`ItlIwx` HAL）：
+
+| 项目 | Clean 版（2026-12-11） | Slim 版（2026-12-29） |
+| --- | --- | --- |
+| 二进制大小 | 2,062,416 B | 1,596,056 B（-466,360 B，-22.61%） |
+| ZIP 大小 | 1,333,880 B | 1,130,866 B（-203,014 B） |
+| 全局导出符号 | 2,163 | 12 |
+
+Slim 版裁切内容：
+
+- `AirportItlwm/IOPCIEDeviceWrapper.cpp`：只保留 `ItlIwx` 匹配与实例化，移除 `ItlIwm`、`ItlIwn` 分支。
+- `itlwm.xcodeproj/project.pbxproj`：从 `AirportItlwm-Tahoe`（Debug/Release 共用的 Sources 阶段）移除 `hal_iwm/` 16 个 `.cpp` 和 `ItlIwn.cpp`（共 17 个源文件）。
+- 新增 `itlwm/exported_symbols_iwx.txt`（11 个内部类的 `gMetaClass` + `_kmod_info`），并在 Tahoe Debug/Release 配置中设置 `EXPORTED_SYMBOLS_FILE`。
+  这样链接器 `DEAD_CODE_STRIPPING` 以这 12 个符号为根做死代码回收，清掉未调用的 `cast`/`blf`/`des`/`rmd160`、旧 `amrr`/`mira` 等遗留代码及多余符号表。
+- 保留全部实际使用的 BE200 代码：`ItlIwx`、`ItlIwxMld`（本机固件 `MLD_API_SUPPORT` 位开启，`sc_use_mld_api = true`）、`ItlIwxApi86`，以及 RSN OUI 静态数组修复。
+- 未启用 LTO（LTO 版为 1,568,968 B，收益仅多约 27 KB，未采用）。
+
+产物与回滚：
+
+| 项目 | 值 |
+| --- | --- |
+| Slim ZIP | `../AirportItlwm-BE200-Only-FIX41-OUI-Fix-Slim-20261229.zip` |
+| Slim 二进制 SHA-256 | `b841ab916f229d6f3a26cdb7b4a5491016db008cbe0b1186ae00b51fd94ad50a` |
+| Slim ZIP SHA-256 | `e1f4fb5d19fa2961e2fcac450073a5b87e7cf06674f001c1912eb99c2aa03d79` |
+| 替换前 Clean 二进制备份 | `/Users/x/Documents/Codex/黑苹果/.backups/EFI-AirportItlwm-before-Slim-G-20261229-012628/AirportItlwm` |
+
+### Slim 版构建与验证
+
+```sh
+xcodebuild -project itlwm.xcodeproj -scheme AirportItlwm-Tahoe \
+  -configuration Release ARCHS=x86_64 \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+```
+
+校验项：
+
+- 二进制为 x86_64，`nm -gU` 导出符号恰为 `exported_symbols_iwx.txt` 中的 12 个。
+- `__mod_init_func` / `__mod_term_func` 各 8 个指针且全部落在 `__text` 内。
+- 内嵌 GL92 `ucode`/`pnvm` zlib 数据与 Clean 版逐字节一致，`Info.plist` 功能键一致。
+- `scripts/check_rsn_oui.py` 对模拟关联请求返回 `RSN OUI OK: offset=9 oui=000fac length=20`。
+
+## 历史 Clean 版产物（2026-12-11，归档保留）
 
 | 文件 | 用途 | SHA-256 |
 | --- | --- | --- |

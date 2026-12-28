@@ -12,6 +12,10 @@ It is not a GitHub fork. The upstream GPL-2.0 license and notices are retained.
 - Only the GL92 ucode and PNVM firmware files are referenced.
 - `ieee80211_add_rsn_body()` uses static OUI storage, fixing the C++
   compound-literal lifetime bug that produced an invalid `ff ff ff` RSN OUI.
+- Only the `ItlIwx` HAL is compiled and selected (`ItlIwm`/`ItlIwn` sources are
+  excluded from the `AirportItlwm-Tahoe` target), and Tahoe exports only
+  `itlwm/exported_symbols_iwx.txt` (12 symbols) so dead-code stripping removes
+  unused crypto/rate-control code. Binary size: 1,596,056 B (down from 2,062,416 B).
 - `scripts/check_rsn_oui.py` checks the RSN OUI in an association-request hex
   dump.
 - Build and verification details are in
